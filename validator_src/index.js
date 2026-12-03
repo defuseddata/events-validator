@@ -7,6 +7,7 @@ const { checkWithSchema } = require('./helpers/validationHelpers.js');
 const { logPassed } = require('./helpers/loggingHelpers.js');
 const { errorLogEntries, validLogEntries, validFieldsEntries } = require('./helpers/loggingHelpers.js');
 const { loadJsonFromGCS, logEventsToBigquery, BQ_DATASET, BQ_TABLE, BUCKET_NAME  } = require('./helpers/cloudHelpers.js');
+const { getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace } = require('./helpers/requestHelpers.js');
 
 const eventNameAttrEnv = process.env.EVENT_NAME_ATTRIBUTE;
 const eventNameAttribute = (eventNameAttrEnv ? eventNameAttrEnv.trim() : 'event_name');
@@ -42,37 +43,53 @@ exports.validateEvent = (req, res) => {
     return res.status(400).send({ status: 'invalid_request', message: `Missing eventNameAttribute "${eventNameAttribute}" in payload` });
   }
 
-  loadJsonFromGCS(`${eventName}.json`)
+  const { workspace, error: workspaceError } = getWorkspace(req);
+  if (workspaceError) {
+    console.error('Invalid workspace in request path:', req.path);
+    return res.status(400).send({ status: 'invalid_request', message: workspaceError });
+  }
+  if (!isSafeEventName(eventName)) {
+    console.error('Invalid event name:', eventName);
+    return res.status(400).send({ status: 'invalid_request', message: 'Invalid event name' });
+  }
+
+  loadJsonFromGCS(schemaObjectPath(workspace, eventName))
     .then((masterSchema) => {
       if (!masterSchema) {
-        console.error('No valid schema found for', eventName);
+        console.error('No valid schema found for', eventName, 'in workspace', workspace);
         return res.status(404).send({ status: 'schema_not_found', message: `Schema not found for event: ${eventName}` });
       }
       try {
+        // The log arrays are shared by every request in this instance. Everything from the reset
+        // to the copies below is synchronous, so another request cannot write into them in between.
+        resetLogs();
         checkWithSchema(masterSchema, eventData, '', eventName, eventId, eventData, getByPath);
+        if (errorLogEntries.length === 0) logPassed(eventId, eventName, eventData);
+        const errors = tagWorkspace(errorLogEntries.slice(), workspace);
+        const valid = tagWorkspace(validLogEntries.slice(), workspace);
+        const fields = tagWorkspace(validFieldsEntries.slice(), workspace);
+        resetLogs();
 
-        if (errorLogEntries.length > 0) {
-          console.log('Validation errors found:', errorLogEntries);
-          logEventsToBigquery(errorLogEntries);
-          logEventsToBigquery(validFieldsEntries);
+        if (errors.length > 0) {
+          console.log('Validation errors found:', errors);
+          logEventsToBigquery(errors);
+          logEventsToBigquery(fields);
           return res.status(400).send({
             status: 'validation_failed',
             message: 'Validation errors occurred',
-            errorsLogged: errorLogEntries.length,
+            errorsLogged: errors.length,
           });
-        } else {
-          logPassed(eventId, eventName, eventData);
-          if (validLogEntries.length > 0) {
-            console.log('Valid events found:', validLogEntries);
-            logEventsToBigquery(validLogEntries);
-            logEventsToBigquery(validFieldsEntries);
-            return res.status(200).send({
-              status: 'event valid',
-              eventsLogged: validLogEntries.length,
-            });
-          }
-          return res.status(200).send({ status: 'event valid', eventsLogged: 0 });
         }
+        if (valid.length > 0) {
+          console.log('Valid events found:', valid);
+          logEventsToBigquery(valid);
+          logEventsToBigquery(fields);
+          return res.status(200).send({
+            status: 'event valid',
+            eventsLogged: valid.length,
+          });
+        }
+        return res.status(200).send({ status: 'event valid', eventsLogged: 0 });
       } catch (err) {
         console.error('Error during validation or logging:', err);
         return res.status(500).send({ status: 'error', message: 'Internal server error' });
@@ -82,8 +99,6 @@ exports.validateEvent = (req, res) => {
       console.error('Error loading schema from GCS:', err);
       return res.status(500).send({ status: 'error', message: 'Internal server error' });
     });
-
-  resetLogs();
 };
 
 function getByPath(obj, path) {
