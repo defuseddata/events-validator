@@ -1,0 +1,45 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace } = require('../helpers/requestHelpers.js');
+
+test('no workspace segment means the default workspace', () => {
+  for (const path of ['/eventsValidator', '/eventsValidator/', '/', '', '/anything']) {
+    assert.deepEqual(getWorkspace({ path }), { workspace: 'default', error: null }, path);
+  }
+  assert.equal(getWorkspace({}).workspace, 'default');
+});
+
+test('workspace is the segment after eventsValidator', () => {
+  assert.equal(getWorkspace({ path: '/eventsValidator/going' }).workspace, 'going');
+  assert.equal(getWorkspace({ path: '/eventsValidator/going/' }).workspace, 'going');
+  assert.equal(getWorkspace({ path: '/eventsValidator/going-app_2' }).workspace, 'going-app_2');
+  assert.equal(getWorkspace({ path: '/v1/eventsValidator/empik' }).workspace, 'empik');
+});
+
+test('bad workspace names are rejected', () => {
+  for (const name of ['Going', '-x', '_x', 'a b', 'a.b', '..', '%2e%2e', 'x'.repeat(64)]) {
+    const r = getWorkspace({ path: `/eventsValidator/${name}` });
+    assert.equal(r.workspace, null, name);
+    assert.ok(r.error, name);
+  }
+  assert.ok(getWorkspace({ path: '/eventsValidator/a/b' }).error);
+});
+
+test('event names cannot reach into another workspace or climb up', () => {
+  for (const ok of ['purchase', 'add_to_cart', 'Page Summary', 'a.b']) assert.equal(isSafeEventName(ok), true, ok);
+  for (const bad of ['going/purchase', '../x', '..', '.hidden', 'a\\b', 'a\nb', '', 'x'.repeat(201), 123, null, undefined, {}]) {
+    assert.equal(isSafeEventName(bad), false, String(bad));
+  }
+});
+
+test('schema object path: default keeps the bucket root, others get a folder', () => {
+  assert.equal(schemaObjectPath('default', 'purchase'), 'purchase.json');
+  assert.equal(schemaObjectPath('going', 'purchase'), 'going/purchase.json');
+});
+
+test('workspace is added to rows only for non-default workspaces', () => {
+  const rows = [{ event_id: '1' }];
+  assert.equal(tagWorkspace(rows, 'default'), rows);
+  assert.deepEqual(tagWorkspace(rows, 'going'), [{ event_id: '1', workspace: 'going' }]);
+  assert.deepEqual(rows, [{ event_id: '1' }], 'input rows are not mutated');
+});

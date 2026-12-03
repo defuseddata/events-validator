@@ -1,0 +1,121 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+process.env.SCHEMA_BUCKET = 'bucket';
+process.env.BQ_DATASET = 'dataset';
+process.env.BQ_TABLE = 'table';
+
+// Replace the Google clients with fakes: nothing here touches GCS or BigQuery.
+const schemas = new Map();
+const loaded = [];
+const bqRows = [];
+let loadDelay = () => Promise.resolve();
+
+const cloudHelpersPath = require.resolve('../helpers/cloudHelpers.js');
+require.cache[cloudHelpersPath] = {
+  id: cloudHelpersPath,
+  filename: cloudHelpersPath,
+  loaded: true,
+  exports: {
+    BUCKET_NAME: 'bucket',
+    BQ_DATASET: 'dataset',
+    BQ_TABLE: 'table',
+    logValidFieldsFlag: false,
+    loadJsonFromGCS: async (name) => {
+      loaded.push(name);
+      await loadDelay(name);
+      return schemas.get(name) ?? null;
+    },
+    logEventsToBigquery: (rows) => bqRows.push(...rows),
+  },
+};
+
+const { validateEvent } = require('../index.js');
+
+const SCHEMA = { method: { type: 'string' } };
+
+function call(reqPath, data) {
+  return new Promise((resolve) => {
+    const res = {
+      status(code) { this.code = code; return this; },
+      send(body) { resolve({ code: this.code, body }); },
+    };
+    validateEvent({ path: reqPath, body: { data } }, res);
+  });
+}
+
+test.beforeEach(() => {
+  schemas.clear();
+  loaded.length = 0;
+  bqRows.length = 0;
+  loadDelay = () => Promise.resolve();
+});
+
+test('default workspace reads the schema from the bucket root and writes rows without a workspace', async () => {
+  schemas.set('login.json', SCHEMA);
+  const r = await call('/eventsValidator', { event_name: 'login', method: 'google' });
+  assert.equal(r.code, 200);
+  assert.deepEqual(loaded, ['login.json']);
+  assert.ok(bqRows.length > 0);
+  assert.ok(bqRows.every((row) => !('workspace' in row)));
+});
+
+test('a named workspace reads its own folder and tags the rows', async () => {
+  schemas.set('going/login.json', SCHEMA);
+  const r = await call('/eventsValidator/going', { event_name: 'login', method: 'google' });
+  assert.equal(r.code, 200);
+  assert.deepEqual(loaded, ['going/login.json']);
+  assert.ok(bqRows.every((row) => row.workspace === 'going'));
+});
+
+test('a schema that exists only in another workspace is not found', async () => {
+  schemas.set('going/login.json', SCHEMA);
+  const r = await call('/eventsValidator/empik', { event_name: 'login', method: 'google' });
+  assert.equal(r.code, 404);
+  assert.equal(r.body.status, 'schema_not_found');
+  assert.equal(bqRows.length, 0);
+});
+
+test('failed validation is logged under the workspace', async () => {
+  schemas.set('going/login.json', SCHEMA);
+  const r = await call('/eventsValidator/going', { event_name: 'login', method: 123 });
+  assert.equal(r.code, 400);
+  assert.equal(r.body.status, 'validation_failed');
+  assert.equal(r.body.errorsLogged, 1);
+  assert.ok(bqRows.every((row) => row.workspace === 'going' && row.status === 'error'));
+});
+
+test('an invalid workspace name is rejected before any schema is loaded', async () => {
+  const r = await call('/eventsValidator/Bad..Name', { event_name: 'login' });
+  assert.equal(r.code, 400);
+  assert.equal(r.body.status, 'invalid_request');
+  assert.equal(loaded.length, 0);
+});
+
+test('an event name cannot read a schema from another workspace', async () => {
+  schemas.set('going/login.json', SCHEMA);
+  for (const reqPath of ['/eventsValidator', '/eventsValidator/empik']) {
+    const r = await call(reqPath, { event_name: 'going/login', method: 'x' });
+    assert.equal(r.code, 400, reqPath);
+  }
+  assert.equal(loaded.length, 0);
+});
+
+test('concurrent requests do not see each other\'s validation errors', async () => {
+  schemas.set('login.json', SCHEMA);
+  // Request A (invalid) finishes loading its schema first, then B (valid).
+  const order = [];
+  loadDelay = () => new Promise((resolve) => order.push(resolve));
+  const a = call('/eventsValidator', { event_name: 'login', method: 123 });
+  const b = call('/eventsValidator', { event_name: 'login', method: 'google' });
+  await new Promise((resolve) => setImmediate(resolve));
+  order[0]();
+  await a;
+  order[1]();
+  const [ra, rb] = [await a, await b];
+  assert.equal(ra.code, 400);
+  assert.equal(rb.code, 200, 'the valid event must not inherit the other request\'s errors');
+  const errorRows = bqRows.filter((row) => row.status === 'error');
+  assert.equal(errorRows.length, 1);
+});
