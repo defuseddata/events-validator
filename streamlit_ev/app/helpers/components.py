@@ -13,27 +13,26 @@ from helpers.storage import (
     create_branch,
     clear_cache,
 )
+from helpers.github import DEFAULT_BRANCH
 
 
 def render_branch_selector(
     key: str = "branch_selector",
     on_change: Optional[Callable] = None,
     show_create: bool = True,
-    compact: bool = False
 ):
     """
-    Render a branch selector dropdown with optional create branch functionality.
+    Render the branch bar: selector, refresh, optional create-branch button and
+    a badge with repo and branch (GitHub mode); nothing but a caption in GCS mode.
 
     Args:
         key: Unique key for the widget.
         on_change: Optional callback when branch changes.
         show_create: Whether to show the create branch button.
-        compact: Whether to use compact layout.
     """
     if not is_github_mode():
         # In GCS mode, just show a note
-        if not compact:
-            st.caption("Storage: GCS (single branch)")
+        st.caption("Storage: GCS (single branch)")
         return
 
     branches = list_branches()
@@ -45,13 +44,10 @@ def render_branch_selector(
 
     current_idx = branches.index(current) if current in branches else 0
 
-    from helpers.github import DEFAULT_BRANCH
-
     info = get_storage_info()
 
-    # One compact row, identical on every page. `compact` is kept only for
-    # backward compatibility. Buttons are icon-only (tooltip via `help`) so
-    # they never wrap.
+    # One compact row, identical on every page. Buttons are icon-only
+    # (tooltip via `help`) so they never wrap.
     widths = [5, 1, 1, 7] if show_create else [5, 1, 8]
     cols = st.columns(widths, vertical_alignment="center")
     col_sel, col_refresh = cols[0], cols[1]
