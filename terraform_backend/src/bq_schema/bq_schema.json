@@ -63,5 +63,10 @@
     "name": "date_utc",
     "type": "DATE",
     "mode": "NULLABLE"
+  },
+  {
+    "name": "workspace",
+    "type": "STRING",
+    "mode": "NULLABLE"
   }
 ]
