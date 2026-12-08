@@ -19,8 +19,10 @@ resource "google_bigquery_table" "event_validator_data_table" {
         field = "date_utc"
     }
 
-    # Cluster on the columns the report filters/groups by (event_name, field).
-    clustering = ["event_name", "field"]
+    # Cluster on the columns the report filters/groups by (workspace, event_name, field).
+    # Existing installs: run `bq update --clustering_fields=workspace,event_name,field <table>`
+    # before `terraform apply`, otherwise Terraform would recreate the table.
+    clustering = ["workspace", "event_name", "field"]
 
     deletion_protection = var.deletion_protection
 }
