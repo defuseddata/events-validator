@@ -19,6 +19,8 @@ from typing import Optional, Dict, List, Any, Tuple
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
+from helpers.workspace import join_path, get_current_workspace
+
 load_dotenv()
 
 # Configuration from environment
@@ -118,15 +120,22 @@ class GitHubListError(Exception):
     """Raised when the schema list cannot be fetched from GitHub."""
 
 
-# Short-lived cache of schema listings, keyed by branch: {branch: (fetched_at, names)}.
+# Short-lived cache of schema listings, keyed by (workspace, branch):
+# {(workspace, branch): (fetched_at, names)}.
 # Only successful listings are stored, so an error never turns into a cached "no schemas".
-_schema_list_cache: Dict[str, Tuple[float, List[str]]] = {}
+_schema_list_cache: Dict[Tuple[str, str], Tuple[float, List[str]]] = {}
 
 
 def invalidate_schema_list_cache() -> None:
     """Drop cached schema listings (after a write or a manual refresh). Switching
-    branches needs no invalidation: the cache is keyed by branch."""
+    branches or workspaces needs no invalidation: the cache is keyed by both."""
     _schema_list_cache.clear()
+
+
+def _repo_path(name: str = "", workspace: Optional[str] = None) -> str:
+    """Repo path of `name` in a workspace: `schemas/<name>` for default,
+    `schemas/<ws>/<name>` otherwise. With no name it is the workspace folder itself."""
+    return join_path(SCHEMA_REPO_PATH, name, workspace)
 
 
 def _branch_is_accessible(branch: str) -> bool:
@@ -139,13 +148,16 @@ def _branch_is_accessible(branch: str) -> bool:
         return False
 
 
-def list_schemas(branch: str = DEFAULT_BRANCH, max_age: float = 0) -> List[str]:
+def list_schemas(
+    branch: str = DEFAULT_BRANCH, max_age: float = 0, workspace: Optional[str] = None
+) -> List[str]:
     """
-    List all schema files in the repository for a given branch.
+    List all schema files in the repository for a given branch and workspace.
 
     Args:
         branch: The branch name to list schemas from.
         max_age: Serve a cached listing no older than this many seconds (0 = always fetch).
+        workspace: Workspace to list (default: the current one).
 
     Returns:
         List of schema filenames (e.g., ["purchase.json", "add_to_cart.json"]).
@@ -159,11 +171,13 @@ def list_schemas(branch: str = DEFAULT_BRANCH, max_age: float = 0) -> List[str]:
     if not is_configured():
         return []
 
-    cached = _schema_list_cache.get(branch)
+    workspace = workspace or get_current_workspace()
+    cache_key = (workspace, branch)
+    cached = _schema_list_cache.get(cache_key)
     if max_age and cached and time.monotonic() - cached[0] < max_age:
         return list(cached[1])
 
-    url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{SCHEMA_REPO_PATH}"
+    url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{_repo_path(workspace=workspace)}"
     params = {"ref": branch}
 
     try:
@@ -181,17 +195,20 @@ def list_schemas(branch: str = DEFAULT_BRANCH, max_age: float = 0) -> List[str]:
         print(f"Error listing schemas: {e}")
         raise GitHubListError(f"Could not list schemas on branch '{branch}': {_auth_hint(e) or e}") from e
 
-    _schema_list_cache[branch] = (time.monotonic(), schema_files)
+    _schema_list_cache[cache_key] = (time.monotonic(), schema_files)
     return list(schema_files)
 
 
-def read_schema(schema_name: str, branch: str = DEFAULT_BRANCH) -> Dict[str, Any]:
+def read_schema(
+    schema_name: str, branch: str = DEFAULT_BRANCH, workspace: Optional[str] = None
+) -> Dict[str, Any]:
     """
     Read a single schema file from the repository.
 
     Args:
         schema_name: The schema filename (e.g., "purchase.json").
         branch: The branch to read from.
+        workspace: Workspace to read from (default: the current one).
 
     Returns:
         The parsed JSON schema as a dictionary, or empty dict on error.
@@ -203,7 +220,7 @@ def read_schema(schema_name: str, branch: str = DEFAULT_BRANCH) -> Dict[str, Any
     if not schema_name.endswith(".json"):
         schema_name = f"{schema_name}.json"
 
-    url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{SCHEMA_REPO_PATH}/{schema_name}"
+    url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{_repo_path(schema_name, workspace)}"
     params = {"ref": branch}
 
     try:
@@ -232,8 +249,11 @@ def read_schemas_parallel(schema_names: List[str], branch: str = DEFAULT_BRANCH)
     Returns:
         Dictionary mapping schema names to their contents.
     """
+    # Resolve the workspace here: worker threads have no session state.
+    workspace = get_current_workspace()
+
     def fetch_one(name: str) -> Tuple[str, Dict[str, Any]]:
-        return (name, read_schema(name, branch))
+        return (name, read_schema(name, branch, workspace))
 
     with ThreadPoolExecutor(max_workers=10) as executor:
         results = list(executor.map(fetch_one, schema_names))
@@ -254,7 +274,7 @@ def read_repo_json(branch: str = DEFAULT_BRANCH) -> Dict[str, Any]:
     if not is_configured():
         return {}
 
-    url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{SCHEMA_REPO_PATH}/repo.json"
+    url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{_repo_path('repo.json')}"
     params = {"ref": branch}
 
     try:
@@ -329,7 +349,7 @@ def write_schema(
     if not schema_name.endswith(".json"):
         schema_name = f"{schema_name}.json"
 
-    file_path = f"{SCHEMA_REPO_PATH}/{schema_name}"
+    file_path = _repo_path(schema_name)
     url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{file_path}"
 
     # Get existing file SHA if updating
@@ -386,7 +406,7 @@ def write_repo_json(
     if not GITHUB_TOKEN:
         return False, "GitHub token required for write operations"
 
-    file_path = f"{SCHEMA_REPO_PATH}/repo.json"
+    file_path = _repo_path("repo.json")
     url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{file_path}"
 
     # Get existing file SHA if updating

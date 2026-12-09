@@ -5,6 +5,7 @@ import json
 import os
 import streamlit as st
 from concurrent.futures import ThreadPoolExecutor
+from helpers.workspace import folder as workspace_folder
 load_dotenv()
 
 bucket_name = os.getenv("BUCKET_NAME")
@@ -59,6 +60,14 @@ def get_bq_client():
         
     return _bq_client
 
+def _blob_name(name, folder=None):
+    """Object name in the bucket: `<name>` for the default workspace (bucket root),
+    `<ws>/<name>` otherwise. `folder` must be passed explicitly from worker threads."""
+    if folder is None:
+        folder = workspace_folder()
+    return f"{folder}/{name}" if folder else name
+
+
 def uploadJson(data, destination_blob_name, silent=False):
     bucket = get_bucket()
     if not bucket:
@@ -66,7 +75,7 @@ def uploadJson(data, destination_blob_name, silent=False):
             st.error("GCP not initialized (check credentials)")
         return
 
-    blob = bucket.blob(destination_blob_name)
+    blob = bucket.blob(_blob_name(destination_blob_name))
     try:
         blob.upload_from_string(
             data=json.dumps(data),
@@ -93,18 +102,24 @@ def listAllSchemas():
     bucket = get_bucket()
     if not bucket: return []
     try:
-        blobs = bucket.list_blobs()
-        schema_files = [blob.name for blob in blobs if blob.name.endswith('.json')]
-        return schema_files
+        folder = workspace_folder()
+        if folder:
+            prefix = f"{folder}/"
+            blobs = bucket.list_blobs(prefix=prefix)
+            names = [blob.name[len(prefix):] for blob in blobs]
+        else:
+            # Default workspace = bucket root; objects inside workspace folders are not its schemas.
+            names = [blob.name for blob in bucket.list_blobs()]
+        return [n for n in names if n.endswith('.json') and '/' not in n]
     except Exception as e:
         print(f"Error listing schemas: {e}")
         return []
 
-def readSchemaToJson(schema_name):
+def readSchemaToJson(schema_name, folder=None):
     bucket = get_bucket()
     if not bucket: return {}
     try:
-        blob = bucket.blob(schema_name)
+        blob = bucket.blob(_blob_name(schema_name, folder))
         schema_data = json.loads(blob.download_as_string())
         return schema_data
     except Exception as e:
@@ -116,15 +131,17 @@ def read_schemas_parallel(schema_names):
     Reads multiple schemas in parallel using ThreadPoolExecutor.
     Returns a dict { schema_name: schema_data }.
     """
+    # Resolve the workspace folder here: worker threads have no session state.
+    folder = workspace_folder()
     with ThreadPoolExecutor(max_workers=10) as executor:
-        results = list(executor.map(readSchemaToJson, schema_names))
+        results = list(executor.map(lambda n: readSchemaToJson(n, folder), schema_names))
     
     return dict(zip(schema_names, results))
 
 def readRepoFromJson():
     bucket = get_bucket()
     if not bucket: return {}
-    blob = bucket.blob(repo_file_name)
+    blob = bucket.blob(_blob_name(repo_file_name))
 
     if not blob.exists():
         empty_json = json.dumps({})
@@ -145,7 +162,7 @@ def writeRepoToJson(repo_data):
     if not bucket:
         st.error("GCP not initialized")
         return
-    blob = bucket.blob(repo_file_name)
+    blob = bucket.blob(_blob_name(repo_file_name))
     try:
         blob.upload_from_string(
             data=json.dumps(repo_data),

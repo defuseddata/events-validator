@@ -99,6 +99,14 @@ def set_current_branch(branch: str):
         gh_set_current_branch(branch)
 
 
+# Workspace context (both backends): `default` keeps today's layout, others use a sub-folder.
+from helpers.workspace import (  # noqa: E402,F401  (re-exported as part of the storage API)
+    DEFAULT_WORKSPACE,
+    get_current_workspace,
+    set_current_workspace,
+)
+
+
 # Schema operations
 def list_schemas(branch: Optional[str] = None, max_age: float = 0) -> List[str]:
     """
