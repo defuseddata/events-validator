@@ -12,6 +12,8 @@ from helpers.storage import (
     direct_default_branch_save_blocked,
     DEFAULT_BRANCH_BLOCKED_MESSAGE,
     clear_cache,
+    get_current_workspace,
+    DEFAULT_WORKSPACE,
 )
 from helpers.components import render_branch_selector, render_storage_status, render_commit_history
 from helpers.helpers import readSchemaAndSetState
@@ -47,14 +49,19 @@ def render_explorer():
             "branch": None,     # Track which branch the cache is for
         }
 
-    # Invalidate cache if branch changed
+    # Invalidate cache if branch or workspace changed
     current_branch = get_current_branch() if is_github_mode() else "main"
-    if st.session_state.explorer_cache.get("branch") != current_branch:
+    current_workspace = get_current_workspace()
+    if (
+        st.session_state.explorer_cache.get("branch") != current_branch
+        or st.session_state.explorer_cache.get("workspace", DEFAULT_WORKSPACE) != current_workspace
+    ):
         st.session_state.explorer_cache = {
             "schemas": {},
             "health": {},
             "last_sync": None,
             "branch": current_branch,
+            "workspace": current_workspace,
         }
 
     # ---------------------------------------------------------
@@ -88,6 +95,7 @@ def render_explorer():
                 st.session_state.explorer_cache["health"] = health_map
                 st.session_state.explorer_cache["last_sync"] = time.strftime("%H:%M:%S")
                 st.session_state.explorer_cache["branch"] = current_branch
+                st.session_state.explorer_cache["workspace"] = current_workspace
             except Exception as e:
                 st.error(f"Failed to fetch schemas: {e}")
                 traceback.print_exc()
