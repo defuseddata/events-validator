@@ -38,21 +38,58 @@ def get_current_workspace() -> str:
     return st.session_state.get(_SESSION_KEY) or DEFAULT_WORKSPACE
 
 
-def set_current_workspace(workspace: str) -> None:
-    """Select a workspace and drop session data that belongs to the previous one."""
-    validate_workspace(workspace)
-    if st.session_state.get(_SESSION_KEY, DEFAULT_WORKSPACE) == workspace:
-        return
-    st.session_state[_SESSION_KEY] = workspace
+def new_explorer_cache(**extra) -> dict:
+    """An empty Explorer cache; `extra` adds keys such as branch/workspace."""
+    return {"schemas": {}, "health": {}, "last_sync": None, **extra}
+
+
+def reset_session_caches() -> None:
+    """Drop the Explorer cache and the loaded parameter repo (both are per branch/workspace)."""
     if "explorer_cache" in st.session_state:
-        st.session_state["explorer_cache"] = {"schemas": {}, "health": {}, "last_sync": None}
+        st.session_state["explorer_cache"] = new_explorer_cache()
     if "repo" in st.session_state:
         del st.session_state["repo"]
 
 
+# Builder state that belongs to the schema being edited. It must not survive a workspace
+# switch: with the same event name still loaded, the overwrite guard would treat a save into
+# the new workspace as editing an existing schema and skip its "already exists" check.
+_BUILDER_STATE_KEYS = (
+    "schema", "event_name", "loaded_schema_name", "schema_version", "event_name_conflict",
+)
+_BUILDER_STATE_PREFIXES = ("adv_expanded_", "array_expanded_", "arr_nested_reset_epoch_")
+
+
+def clear_builder_state() -> None:
+    """Forget the schema being edited in the Builder (the draft is discarded)."""
+    for key in list(st.session_state.keys()):
+        if key in _BUILDER_STATE_KEYS or key.startswith(_BUILDER_STATE_PREFIXES):
+            del st.session_state[key]
+
+
+def set_current_workspace(workspace: str) -> None:
+    """Select a workspace and drop session data that belongs to the previous one.
+
+    This discards an unsaved Builder draft. The UI must ask the user first
+    (discard and switch / stay); this function does not.
+    """
+    validate_workspace(workspace)
+    if st.session_state.get(_SESSION_KEY, DEFAULT_WORKSPACE) == workspace:
+        return
+    st.session_state[_SESSION_KEY] = workspace
+    reset_session_caches()
+    clear_builder_state()
+
+
 def folder(workspace: Optional[str] = None) -> str:
-    """Sub-folder of a workspace relative to the schemas root: "" for default, else "<ws>"."""
-    workspace = validate_workspace(workspace or get_current_workspace())
+    """Sub-folder of a workspace relative to the schemas root: "" for default, else "<ws>".
+
+    `None` means the current workspace. An empty or otherwise invalid name is an error,
+    never a silent fallback: a write meant for one workspace must not land in another.
+    """
+    if workspace is None:
+        workspace = get_current_workspace()
+    workspace = validate_workspace(workspace)
     return "" if workspace == DEFAULT_WORKSPACE else workspace
 
 

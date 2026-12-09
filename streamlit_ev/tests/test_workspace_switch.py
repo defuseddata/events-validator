@@ -28,6 +28,7 @@ explorer.render_commit_history = lambda **k: None
 explorer.list_schemas = lambda: list(DATA[get_current_workspace()])
 explorer.read_schemas_parallel = lambda files: {{f: DATA[get_current_workspace()][f] for f in files}}
 explorer.check_schema_health = lambda content, repo: {{}}
+explorer.read_repo = lambda: {{}}
 st.session_state.setdefault("repo", {{}})
 explorer.render_explorer()
 """

@@ -104,6 +104,7 @@ from helpers.workspace import (  # noqa: E402,F401  (re-exported as part of the 
     DEFAULT_WORKSPACE,
     get_current_workspace,
     set_current_workspace,
+    reset_session_caches,
 )
 
 
@@ -363,7 +364,4 @@ def clear_cache():
     if GITHUB_CONFIGURED:
         from helpers.github import invalidate_schema_list_cache
         invalidate_schema_list_cache()
-    if "explorer_cache" in st.session_state:
-        st.session_state.explorer_cache = {"schemas": {}, "health": {}, "last_sync": None}
-    if "repo" in st.session_state:
-        del st.session_state.repo
+    reset_session_caches()

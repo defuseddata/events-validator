@@ -15,6 +15,7 @@ from helpers.storage import (
     get_current_workspace,
     DEFAULT_WORKSPACE,
 )
+from helpers.workspace import new_explorer_cache
 from helpers.components import render_branch_selector, render_storage_status, render_commit_history
 from helpers.helpers import readSchemaAndSetState
 from helpers.updater import check_schema_health, update_schema_full, render_diff_ui, construct_schema_definition, preserve_schema_customization
@@ -24,9 +25,13 @@ repo_file_name = os.getenv("REPO_JSON_FILE") or "repo.json"
 
 
 def render_explorer():
-    # Load repo from storage (GitHub or GCS based on config)
+    # Load repo from storage (GitHub or GCS based on config). It belongs to one workspace,
+    # so reload it when the workspace changed (also if it changed without the setter).
+    if st.session_state.get("repo_workspace", DEFAULT_WORKSPACE) != get_current_workspace():
+        st.session_state.pop("repo", None)
     if "repo" not in st.session_state:
         st.session_state.repo = read_repo() or {}
+        st.session_state.repo_workspace = get_current_workspace()
 
     if st.session_state.get("toast_message"):
         st.success(st.session_state.toast_message)
@@ -56,13 +61,9 @@ def render_explorer():
         st.session_state.explorer_cache.get("branch") != current_branch
         or st.session_state.explorer_cache.get("workspace", DEFAULT_WORKSPACE) != current_workspace
     ):
-        st.session_state.explorer_cache = {
-            "schemas": {},
-            "health": {},
-            "last_sync": None,
-            "branch": current_branch,
-            "workspace": current_workspace,
-        }
+        st.session_state.explorer_cache = new_explorer_cache(
+            branch=current_branch, workspace=current_workspace
+        )
 
     # ---------------------------------------------------------
     # CACHE CONTROL

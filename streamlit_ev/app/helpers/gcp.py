@@ -144,6 +144,10 @@ def readRepoFromJson():
     blob = bucket.blob(_blob_name(repo_file_name))
 
     if not blob.exists():
+        if workspace_folder():
+            # Reading must not write: a mistyped or unprovisioned workspace would otherwise
+            # get a phantom `<ws>/repo.json` in the bucket.
+            return {}
         empty_json = json.dumps({})
         blob.upload_from_string(empty_json, content_type='application/json', )
         st.info(f"Repo file '{repo_file_name}' not found. Created a new one.")

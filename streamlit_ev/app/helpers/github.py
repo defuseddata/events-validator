@@ -19,7 +19,7 @@ from typing import Optional, Dict, List, Any, Tuple
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
-from helpers.workspace import join_path, get_current_workspace
+from helpers.workspace import join_path, get_current_workspace, reset_session_caches
 
 load_dotenv()
 
@@ -171,7 +171,8 @@ def list_schemas(
     if not is_configured():
         return []
 
-    workspace = workspace or get_current_workspace()
+    if workspace is None:
+        workspace = get_current_workspace()
     cache_key = (workspace, branch)
     cached = _schema_list_cache.get(cache_key)
     if max_age and cached and time.monotonic() - cached[0] < max_age:
@@ -574,7 +575,9 @@ def get_commit_history(
     Get commit history, optionally filtered by file.
 
     Args:
-        file_path: Optional file path to filter commits.
+        file_path: File or folder to filter commits by. Without it the history is scoped to the
+            current workspace's folder. Note: for `default` that folder is `schemas/`, which also
+            contains the other workspaces' sub-folders (the API cannot exclude them).
         branch: The branch to get history for.
         limit: Maximum number of commits to return.
 
@@ -590,8 +593,7 @@ def get_commit_history(
         "per_page": limit,
     }
 
-    if file_path:
-        params["path"] = file_path
+    params["path"] = file_path or _repo_path()
 
     try:
         response = requests.get(url, headers=_get_headers(), params=params, timeout=10)
@@ -623,7 +625,4 @@ def set_current_branch(branch: str):
     if st.session_state.get("schema_branch") != branch:
         st.session_state.schema_branch = branch
         # Clear caches when branch changes
-        if "explorer_cache" in st.session_state:
-            st.session_state.explorer_cache = {"schemas": {}, "health": {}, "last_sync": None}
-        if "repo" in st.session_state:
-            del st.session_state.repo
+        reset_session_caches()
