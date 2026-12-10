@@ -164,8 +164,11 @@ class GcsPathTests(unittest.TestCase):
     def _bucket(self, names):
         bucket = MagicMock()
 
-        def list_blobs(prefix=None):
-            return [blob(n) for n in names if prefix is None or n.startswith(prefix)]
+        def list_blobs(prefix=None, delimiter=None):
+            found = [n for n in names if prefix is None or n.startswith(prefix)]
+            if delimiter:  # like GCS: only objects directly under the prefix
+                found = [n for n in found if delimiter not in n[len(prefix or ""):]]
+            return [blob(n) for n in found]
 
         bucket.list_blobs.side_effect = list_blobs
         return bucket

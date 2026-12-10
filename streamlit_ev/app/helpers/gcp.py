@@ -108,8 +108,9 @@ def listAllSchemas():
             blobs = bucket.list_blobs(prefix=prefix)
             names = [blob.name[len(prefix):] for blob in blobs]
         else:
-            # Default workspace = bucket root; objects inside workspace folders are not its schemas.
-            names = [blob.name for blob in bucket.list_blobs()]
+            # Default workspace = bucket root. The delimiter keeps the listing to root objects
+            # instead of paging through every workspace folder.
+            names = [blob.name for blob in bucket.list_blobs(delimiter="/")]
         return [n for n in names if n.endswith('.json') and '/' not in n]
     except Exception as e:
         print(f"Error listing schemas: {e}")

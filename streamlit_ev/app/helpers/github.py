@@ -593,7 +593,9 @@ def get_commit_history(
         "per_page": limit,
     }
 
-    params["path"] = file_path or _repo_path()
+    path = file_path or _repo_path()
+    if path:
+        params["path"] = path
 
     try:
         response = requests.get(url, headers=_get_headers(), params=params, timeout=10)

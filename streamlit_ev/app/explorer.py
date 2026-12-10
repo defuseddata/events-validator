@@ -26,12 +26,15 @@ repo_file_name = os.getenv("REPO_JSON_FILE") or "repo.json"
 
 def render_explorer():
     # Load repo from storage (GitHub or GCS based on config). It belongs to one workspace,
-    # so reload it when the workspace changed (also if it changed without the setter).
-    if st.session_state.get("repo_workspace", DEFAULT_WORKSPACE) != get_current_workspace():
+    # so reload it when the workspace changed (also if it changed without the setter). The
+    # Explorer cache remembers the workspace it was built for; other pages that set `repo`
+    # need no stamp of their own.
+    current_workspace = get_current_workspace()
+    cached = st.session_state.get("explorer_cache")
+    if cached is not None and cached.get("workspace", DEFAULT_WORKSPACE) != current_workspace:
         st.session_state.pop("repo", None)
     if "repo" not in st.session_state:
         st.session_state.repo = read_repo() or {}
-        st.session_state.repo_workspace = get_current_workspace()
 
     if st.session_state.get("toast_message"):
         st.success(st.session_state.toast_message)
@@ -47,16 +50,13 @@ def render_explorer():
 
     # Session-bound Cache Initialization
     if "explorer_cache" not in st.session_state:
-        st.session_state.explorer_cache = {
-            "schemas": {},      # { schema_name: content }
-            "health": {},       # { schema_name: health_dict }
-            "last_sync": None,
-            "branch": None,     # Track which branch the cache is for
-        }
+        # schemas: {name: content}, health: {name: health_dict}; branch/workspace: what it is for
+        st.session_state.explorer_cache = new_explorer_cache(
+            branch=None, workspace=current_workspace
+        )
 
     # Invalidate cache if branch or workspace changed
     current_branch = get_current_branch() if is_github_mode() else "main"
-    current_workspace = get_current_workspace()
     if (
         st.session_state.explorer_cache.get("branch") != current_branch
         or st.session_state.explorer_cache.get("workspace", DEFAULT_WORKSPACE) != current_workspace

@@ -28,7 +28,8 @@ def validate_workspace(workspace: str) -> str:
     """
     if workspace == DEFAULT_WORKSPACE:
         return workspace
-    if not isinstance(workspace, str) or not WORKSPACE_PATTERN.match(workspace):
+    # fullmatch, not match + `$`: `$` also matches before a trailing newline ("foo\n").
+    if not isinstance(workspace, str) or not WORKSPACE_PATTERN.fullmatch(workspace):
         raise ValueError(f"Invalid workspace name: {workspace!r}")
     return workspace
 
@@ -56,6 +57,11 @@ def reset_session_caches() -> None:
 # the new workspace as editing an existing schema and skip its "already exists" check.
 _BUILDER_STATE_KEYS = (
     "schema", "event_name", "loaded_schema_name", "schema_version", "event_name_conflict",
+    # Widgets that stay rendered while the workspace is switched from the Builder page itself:
+    # their old value would be written back into the cleared keys above.
+    "event_name_input", "schema_version_input",
+    # Leftover messages of the previous workspace's save.
+    "upload_status", "upload_error", "toast_message",
 )
 _BUILDER_STATE_PREFIXES = ("adv_expanded_", "array_expanded_", "arr_nested_reset_epoch_")
 

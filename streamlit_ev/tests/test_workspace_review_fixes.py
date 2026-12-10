@@ -163,6 +163,75 @@ class ExplorerRepoReloadTests(unittest.TestCase):
         self.assertEqual(at.session_state["repo"], {"owner": "demo-b"})
 
 
+class SecondReviewTests(unittest.TestCase):
+    def test_trailing_newline_is_not_a_valid_workspace(self):
+        for name in ("foo\n", "foo\r\n", "\nfoo"):
+            with self.assertRaises(ValueError, msg=repr(name)):
+                workspace.validate_workspace(name)
+
+    def test_switch_clears_builder_widget_values_and_save_messages(self):
+        state = AttrDict(
+            workspace="default", event_name_input="purchase", schema_version_input=4,
+            upload_status=True, upload_error="x", toast_message="saved",
+        )
+        with patch.object(st, "session_state", state):
+            workspace.set_current_workspace("demo-b")
+        for key in ("event_name_input", "schema_version_input", "upload_status",
+                    "upload_error", "toast_message"):
+            self.assertNotIn(key, state, key)
+
+    def test_default_list_uses_a_root_only_listing(self):
+        bucket = MagicMock()
+        bucket.list_blobs.return_value = []
+        with patch.object(st, "session_state", AttrDict()), \
+             patch.object(gcp, "get_bucket", return_value=bucket):
+            gcp.listAllSchemas()
+        bucket.list_blobs.assert_called_once_with(delimiter="/")
+
+    def test_empty_schema_repo_path_does_not_send_an_empty_path_filter(self):
+        with patch.object(st, "session_state", {}), \
+             patch.object(github, "SCHEMA_REPO_PATH", ""), \
+             patch.object(github, "is_configured", return_value=True), \
+             patch.object(github, "_get_headers", return_value={}), \
+             patch.object(github.requests, "get", return_value=ok([])) as get:
+            github.get_commit_history(branch="main")
+        self.assertNotIn("path", get.call_args.kwargs["params"])
+
+
+COUNTING_SCRIPT = f"""
+import sys
+sys.path.insert(0, {APP_DIR!r})
+import streamlit as st
+import explorer
+
+st.session_state.setdefault("repo_reads", 0)
+def read_repo():
+    st.session_state.repo_reads += 1
+    return {{"fresh": True}}
+
+explorer.is_github_mode = lambda: True
+explorer.get_current_branch = lambda: "main"
+explorer.render_branch_selector = lambda **k: None
+explorer.render_commit_history = lambda **k: None
+explorer.list_schemas = lambda: []
+explorer.read_schemas_parallel = lambda files: {{}}
+explorer.read_repo = read_repo
+explorer.render_explorer()
+"""
+
+
+class RepoSetByOtherPagesTests(unittest.TestCase):
+    def test_repo_from_the_builder_page_is_not_refetched_in_a_workspace(self):
+        # Builder / Repo pages set `repo` themselves (cleaned or fresh), without any stamp,
+        # before the Explorer was ever opened in this workspace.
+        at = AppTest.from_string(COUNTING_SCRIPT, default_timeout=30)
+        at.session_state["workspace"] = "demo-b"
+        at.session_state["repo"] = {"from_builder": True}
+        at.run()
+        self.assertEqual(at.session_state["repo"], {"from_builder": True})
+        self.assertEqual(at.session_state["repo_reads"], 0)
+
+
 class SessionCacheHelperTests(unittest.TestCase):
     def test_new_explorer_cache_shape(self):
         self.assertEqual(
