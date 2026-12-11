@@ -17,8 +17,14 @@ import streamlit as st
 
 DEFAULT_WORKSPACE = "default"
 # Same rule as the sync workflow and the validator.
-WORKSPACE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+# No ^/$ anchors on purpose: always use `fullmatch` (`$` would accept a trailing newline).
+WORKSPACE_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 _SESSION_KEY = "workspace"
+MAX_LABEL_LENGTH = 80
+
+
+class WorkspaceListError(Exception):
+    """The list of workspaces could not be read. It must never pass for "only default"."""
 
 
 def validate_workspace(workspace: str) -> str:
@@ -47,7 +53,8 @@ def new_explorer_cache(**extra) -> dict:
 def reset_session_caches() -> None:
     """Drop the Explorer cache and the loaded parameter repo (both are per branch/workspace)."""
     if "explorer_cache" in st.session_state:
-        st.session_state["explorer_cache"] = new_explorer_cache()
+        # Stamped with the current workspace: the Explorer reloads `repo` when this differs.
+        st.session_state["explorer_cache"] = new_explorer_cache(workspace=get_current_workspace())
     if "repo" in st.session_state:
         del st.session_state["repo"]
 
@@ -60,9 +67,11 @@ _BUILDER_STATE_KEYS = (
     # Widgets that stay rendered while the workspace is switched from the Builder page itself:
     # their old value would be written back into the cleared keys above.
     "event_name_input", "schema_version_input",
-    # Leftover messages of the previous workspace's save.
-    "upload_status", "upload_error", "toast_message",
+    # Leftover result of the previous workspace's save (`upload_status` is initialised to None
+    # by app.py, so it is reset rather than deleted).
+    "upload_error",
 )
+_RESET_TO_NONE_KEYS = ("upload_status",)
 _BUILDER_STATE_PREFIXES = ("adv_expanded_", "array_expanded_", "arr_nested_reset_epoch_")
 
 
@@ -71,6 +80,9 @@ def clear_builder_state() -> None:
     for key in list(st.session_state.keys()):
         if key in _BUILDER_STATE_KEYS or key.startswith(_BUILDER_STATE_PREFIXES):
             del st.session_state[key]
+    for key in _RESET_TO_NONE_KEYS:
+        if key in st.session_state:
+            st.session_state[key] = None
 
 
 def set_current_workspace(workspace: str) -> None:
@@ -124,6 +136,7 @@ def parse_workspaces(data) -> list:
         if not isinstance(ws_id, str) or ws_id in seen or not WORKSPACE_PATTERN.fullmatch(ws_id):
             continue
         name = entry.get("name")
-        result.append({"id": ws_id, "name": name.strip() if isinstance(name, str) and name.strip() else ws_id})
+        label = name.strip()[:MAX_LABEL_LENGTH] if isinstance(name, str) and name.strip() else ws_id
+        result.append({"id": ws_id, "name": label})
         seen.add(ws_id)
     return result

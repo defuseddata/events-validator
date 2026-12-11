@@ -53,6 +53,10 @@ class ParseWorkspacesTests(unittest.TestCase):
         )
         self.assertEqual(workspace.parse_workspaces(data)[-1]["name"], "ok-two")
 
+    def test_long_labels_are_cut(self):
+        data = {"workspaces": [{"id": "demo-b", "name": "x" * 500}]}
+        self.assertEqual(len(workspace.parse_workspaces(data)[1]["name"]), workspace.MAX_LABEL_LENGTH)
+
     def test_wrong_shapes_fall_back_to_default(self):
         for data in ([], "x", {"workspaces": "x"}, {"other": 1}, {"workspaces": None}):
             self.assertEqual(workspace.parse_workspaces(data), DEFAULT_ONLY, repr(data))
@@ -95,6 +99,13 @@ class ReadWorkspacesFileTests(unittest.TestCase):
             with self.assertRaises(github.GitHubListError):
                 github.read_workspaces_file("main")
 
+    def test_payload_that_is_not_a_file_is_an_error(self):
+        # `workspaces.json` being a directory makes the contents API return a list.
+        for payload in ([{"name": "x"}], {"content": "!!not base64!!"}, {"no_content": 1}):
+            with patch.object(github.requests, "get", return_value=resp(200, payload)):
+                with self.assertRaises(github.GitHubListError, msg=repr(payload)):
+                    github.read_workspaces_file("main")
+
     def test_invalid_json_is_an_error(self):
         with patch.object(github.requests, "get", return_value=file_resp("{not json")):
             with self.assertRaises(github.GitHubListError):
@@ -129,6 +140,15 @@ class ListWorkspacesTests(unittest.TestCase):
                 [w["id"] for w in storage.list_workspaces()], ["default", "demo-a", "demo-b"]
             )
 
+    def test_gcs_mode_listing_failure_is_not_hidden(self):
+        with patch.object(storage, "GITHUB_CONFIGURED", False), \
+             patch.object(gcp, "listWorkspaceFolders", side_effect=RuntimeError("no creds")):
+            with self.assertRaises(workspace.WorkspaceListError):
+                storage.list_workspaces()
+
+    def test_github_list_error_is_a_workspace_list_error(self):
+        self.assertTrue(issubclass(github.GitHubListError, workspace.WorkspaceListError))
+
     def test_gcs_mode_empty_bucket_is_default_only(self):
         with patch.object(storage, "GITHUB_CONFIGURED", False), \
              patch.object(gcp, "listWorkspaceFolders", return_value=[]):
@@ -146,15 +166,17 @@ class ListWorkspaceFoldersTests(unittest.TestCase):
             self.assertEqual(gcp.listWorkspaceFolders(), ["demo-a", "demo-b"])
         bucket.list_blobs.assert_called_once_with(delimiter="/")
 
-    def test_failure_gives_no_folders(self):
+    def test_failure_raises_instead_of_looking_like_no_workspaces(self):
         bucket = MagicMock()
         bucket.list_blobs.side_effect = RuntimeError("boom")
         with patch.object(gcp, "get_bucket", return_value=bucket):
-            self.assertEqual(gcp.listWorkspaceFolders(), [])
+            with self.assertRaises(RuntimeError):
+                gcp.listWorkspaceFolders()
 
-    def test_no_bucket_gives_no_folders(self):
+    def test_no_bucket_raises(self):
         with patch.object(gcp, "get_bucket", return_value=None):
-            self.assertEqual(gcp.listWorkspaceFolders(), [])
+            with self.assertRaises(RuntimeError):
+                gcp.listWorkspaceFolders()
 
 
 if __name__ == "__main__":

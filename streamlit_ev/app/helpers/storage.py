@@ -113,16 +113,23 @@ def list_workspaces() -> List[Dict[str, str]]:
     The workspaces to offer, `default` first: [{"id": ..., "name": ...}, ...].
 
     - GitHub mode: `workspaces.json` on the default (production) branch. No file means an
-      install without workspaces: only `default`. Raises GitHubListError if the file cannot
-      be read, so a broken list never passes for "only default".
+      install without workspaces: only `default`.
     - GCS mode: the top-level folders of the bucket (nothing extra is written there).
+
+    Raises WorkspaceListError (GitHubListError is one) when the list cannot be read, so a
+    broken list never passes for "only default".
     """
     from helpers.workspace import parse_workspaces
     if GITHUB_CONFIGURED:
         from helpers.github import read_workspaces_file, DEFAULT_BRANCH
         return parse_workspaces(read_workspaces_file(DEFAULT_BRANCH))
     from helpers.gcp import listWorkspaceFolders
-    return parse_workspaces({"workspaces": [{"id": f} for f in listWorkspaceFolders()]})
+    from helpers.workspace import WorkspaceListError
+    try:
+        folders = listWorkspaceFolders()
+    except Exception as e:
+        raise WorkspaceListError(f"Could not list workspace folders in the bucket: {e}") from e
+    return parse_workspaces({"workspaces": [{"id": f} for f in folders]})
 
 
 # Schema operations

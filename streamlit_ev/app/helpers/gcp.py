@@ -105,7 +105,7 @@ def listAllSchemas():
         folder = workspace_folder()
         if folder:
             prefix = f"{folder}/"
-            blobs = bucket.list_blobs(prefix=prefix)
+            blobs = bucket.list_blobs(prefix=prefix, delimiter="/")
             names = [blob.name[len(prefix):] for blob in blobs]
         else:
             # Default workspace = bucket root. The delimiter keeps the listing to root objects
@@ -118,15 +118,14 @@ def listAllSchemas():
 
 def listWorkspaceFolders():
     """Top-level folders of the bucket (candidate workspaces; names are validated by the caller)."""
+    # Unlike the schema listing this raises on failure: a failed listing must not look like
+    # "no workspaces" (the chooser would offer only default and a save could land there).
     bucket = get_bucket()
-    if not bucket: return []
-    try:
-        blobs = bucket.list_blobs(delimiter="/")
-        list(blobs)  # prefixes are filled in while the listing is consumed
-        return sorted(p.rstrip("/") for p in blobs.prefixes)
-    except Exception as e:
-        print(f"Error listing workspace folders: {e}")
-        return []
+    if not bucket:
+        raise RuntimeError("GCP not initialized (check credentials)")
+    blobs = bucket.list_blobs(delimiter="/")
+    list(blobs)  # prefixes are filled in while the listing is consumed
+    return sorted(p.rstrip("/") for p in blobs.prefixes)
 
 def readSchemaToJson(schema_name, folder=None):
     bucket = get_bucket()

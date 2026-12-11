@@ -19,7 +19,7 @@ from typing import Optional, Dict, List, Any, Tuple
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
-from helpers.workspace import join_path, get_current_workspace, reset_session_caches
+from helpers.workspace import join_path, get_current_workspace, reset_session_caches, WorkspaceListError
 
 load_dotenv()
 
@@ -116,8 +116,8 @@ def _auth_hint(e: Exception) -> str:
     )
 
 
-class GitHubListError(Exception):
-    """Raised when the schema list cannot be fetched from GitHub."""
+class GitHubListError(WorkspaceListError):
+    """Raised when a list (schemas, workspaces) cannot be fetched from GitHub."""
 
 
 # Short-lived cache of schema listings, keyed by (workspace, branch):
@@ -326,7 +326,8 @@ def read_workspaces_file(branch: str = DEFAULT_BRANCH) -> Optional[Dict[str, Any
     except requests.exceptions.RequestException as e:
         print(f"Error reading {WORKSPACES_FILE}: {e}")
         raise GitHubListError(f"Could not read {WORKSPACES_FILE}: {_auth_hint(e) or e}") from e
-    except (json.JSONDecodeError, KeyError, UnicodeDecodeError) as e:
+    except (ValueError, KeyError, TypeError) as e:
+        # ValueError covers bad JSON, bad base64 and bad UTF-8; TypeError a directory/list payload.
         print(f"Error parsing {WORKSPACES_FILE}: {e}")
         raise GitHubListError(f"{WORKSPACES_FILE} is not valid: {e}") from e
 

@@ -176,9 +176,13 @@ class SecondReviewTests(unittest.TestCase):
         )
         with patch.object(st, "session_state", state):
             workspace.set_current_workspace("demo-b")
-        for key in ("event_name_input", "schema_version_input", "upload_status",
-                    "upload_error", "toast_message"):
+        for key in ("event_name_input", "schema_version_input", "upload_error"):
             self.assertNotIn(key, state, key)
+        # app.py initialises upload_status to None, so it is reset, not deleted ...
+        self.assertIn("upload_status", state)
+        self.assertIsNone(state["upload_status"])
+        # ... and a pending message of another page is not ours to drop.
+        self.assertEqual(state["toast_message"], "saved")
 
     def test_default_list_uses_a_root_only_listing(self):
         bucket = MagicMock()
@@ -243,16 +247,39 @@ class SessionCacheHelperTests(unittest.TestCase):
         state = AttrDict(explorer_cache={"schemas": {"a": 1}}, repo={"p": 1})
         with patch.object(st, "session_state", state):
             workspace.reset_session_caches()
-        self.assertEqual(state["explorer_cache"], workspace.new_explorer_cache())
+        self.assertEqual(state["explorer_cache"], workspace.new_explorer_cache(workspace="default"))
         self.assertNotIn("repo", state)
 
     def test_branch_switch_uses_the_same_reset(self):
         state = AttrDict(schema_branch="main", explorer_cache={"schemas": {"a": 1}}, repo={"p": 1})
         with patch.object(st, "session_state", state):
             github.set_current_branch("feat")
-        self.assertEqual(state["explorer_cache"], workspace.new_explorer_cache())
+        self.assertEqual(state["explorer_cache"], workspace.new_explorer_cache(workspace="default"))
         self.assertNotIn("repo", state)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThirdReviewTests(unittest.TestCase):
+    def test_cache_recreated_by_a_switch_is_stamped_with_the_new_workspace(self):
+        state = AttrDict(workspace="default", explorer_cache={"schemas": {"a": 1}}, repo={"p": 1})
+        with patch.object(st, "session_state", state):
+            workspace.set_current_workspace("demo-b")
+        self.assertEqual(state["explorer_cache"]["workspace"], "demo-b")
+
+    def test_unsaved_repo_edits_survive_opening_the_explorer_after_a_switch(self):
+        at = AppTest.from_string(COUNTING_SCRIPT, default_timeout=30)
+        at.session_state["workspace"] = "demo-b"
+        at.session_state["explorer_cache"] = workspace.new_explorer_cache(
+            branch="main", workspace="demo-b"
+        )
+        at.session_state["repo"] = {"edited_on_repo_page": True}
+        at.run()
+        self.assertEqual(at.session_state["repo"], {"edited_on_repo_page": True})
+        self.assertEqual(at.session_state["repo_reads"], 0)
+
+    def test_pattern_has_no_anchors_so_match_cannot_be_misused(self):
+        self.assertIsNone(workspace.WORKSPACE_PATTERN.fullmatch("foo\n"))
+        self.assertEqual(workspace.WORKSPACE_PATTERN.pattern.count("$"), 0)

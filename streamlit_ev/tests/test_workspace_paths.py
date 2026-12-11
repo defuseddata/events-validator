@@ -66,7 +66,10 @@ class SessionContextTests(unittest.TestCase):
         with patch.object(st, "session_state", state):
             workspace.set_current_workspace("demo-b")
             self.assertEqual(state["workspace"], "demo-b")
-            self.assertEqual(state["explorer_cache"], {"schemas": {}, "health": {}, "last_sync": None})
+            self.assertEqual(
+                state["explorer_cache"],
+                {"schemas": {}, "health": {}, "last_sync": None, "workspace": "demo-b"},
+            )
             self.assertNotIn("repo", state)
 
     def test_same_workspace_keeps_state(self):
@@ -184,6 +187,14 @@ class GcsPathTests(unittest.TestCase):
         with patch.object(st, "session_state", {"workspace": "demo-b"}), \
              patch.object(gcp, "get_bucket", return_value=self._bucket(self.NAMES)):
             self.assertEqual(sorted(gcp.listAllSchemas()), ["b.json", "repo.json"])
+
+    def test_workspace_listing_does_not_page_through_nested_objects(self):
+        bucket = MagicMock()
+        bucket.list_blobs.return_value = []
+        with patch.object(st, "session_state", {"workspace": "demo-b"}), \
+             patch.object(gcp, "get_bucket", return_value=bucket):
+            gcp.listAllSchemas()
+        bucket.list_blobs.assert_called_once_with(prefix="demo-b/", delimiter="/")
 
     def test_blob_names(self):
         with patch.object(st, "session_state", {}):
