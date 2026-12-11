@@ -1,0 +1,159 @@
+import os
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+
+import requests
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../app")))
+
+from helpers import environment, github, sync_status
+
+NOW = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+
+
+def iso(seconds_ago):
+    return (NOW - timedelta(seconds=seconds_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def commit(sha="abc", seconds_ago=600, message="feat: x (#7)"):
+    return {"sha": sha, "html_url": f"https://github.com/o/r/commit/{sha}", "message": message,
+            "date": iso(seconds_ago)}
+
+
+def run(sha="abc", status="completed", conclusion="success"):
+    return {"head_sha": sha, "status": status, "conclusion": conclusion,
+            "html_url": f"https://github.com/o/r/actions/runs/1"}
+
+
+def resp(status, payload=None):
+    r = MagicMock()
+    r.status_code = status
+    r.json.return_value = payload
+    return r
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_gcs_is_red(self):
+        self.assertEqual(environment.classify(False, "main", "main", True)["state"], "red")
+
+    def test_production_view_is_green(self):
+        self.assertEqual(environment.classify(True, "main", "main", False)["state"], "green")
+
+    def test_direct_saves_to_default_are_red(self):
+        self.assertEqual(environment.classify(True, "main", "main", True)["state"], "red")
+
+    def test_differing_branch_is_amber(self):
+        self.assertEqual(environment.classify(True, "feat", "main", False, True)["state"], "amber")
+
+    def test_identical_branch_is_green(self):
+        e = environment.classify(True, "feat", "main", False, False)
+        self.assertEqual((e["state"], e["reason"]), ("green", "branch-identical"))
+
+    def test_unknown_comparison_is_amber_not_green(self):
+        self.assertEqual(environment.classify(True, "feat", "main", False, None)["state"], "amber")
+
+
+class DiffTests(unittest.TestCase):
+    def _differs(self, status, files):
+        payload = {"files": [{"filename": f} for f in files]}
+        with patch.object(github, "_get_headers", return_value={}), \
+             patch.object(github, "SCHEMA_REPO_PATH", "schemas"), \
+             patch.object(environment.requests, "get", return_value=resp(status, payload)):
+            return environment.branch_differs_from_default("feat", "main")
+
+    def test_schema_change_counts(self):
+        self.assertTrue(self._differs(200, ["schemas/demo-b/a.json"]))
+
+    def test_other_files_do_not(self):
+        self.assertFalse(self._differs(200, ["README.md", "workspaces.json"]))
+
+    def test_error_is_unknown(self):
+        self.assertIsNone(self._differs(404, []))
+
+
+class EvaluateTests(unittest.TestCase):
+    def setUp(self):
+        p = patch.object(github, "SCHEMA_REPO_OWNER", "o")
+        p.start(); self.addCleanup(p.stop)
+        p = patch.object(github, "SCHEMA_REPO_NAME", "r")
+        p.start(); self.addCleanup(p.stop)
+
+    def ev(self, c, runs, wf="active"):
+        return sync_status.evaluate(c, runs, wf, NOW)
+
+    def test_success(self):
+        r = self.ev(commit(), [run()])
+        self.assertEqual(r["state"], "ok")
+        self.assertEqual(r["links"]["run"], "https://github.com/o/r/actions/runs/1")
+        self.assertEqual(r["links"]["pr"], "https://github.com/o/r/pull/7")
+
+    def test_run_is_matched_by_sha_not_by_position(self):
+        self.assertEqual(self.ev(commit("new"), [run("old")])["state"], "not_started")
+
+    def test_in_progress_is_syncing(self):
+        self.assertEqual(self.ev(commit(), [run(status="in_progress", conclusion=None)])["state"], "syncing")
+
+    def test_failure_states(self):
+        for c in ("failure", "cancelled", "timed_out"):
+            self.assertEqual(self.ev(commit(), [run(conclusion=c)])["state"], "failed", c)
+
+    def test_no_run_yet_is_syncing_then_not_started(self):
+        self.assertEqual(self.ev(commit(seconds_ago=30), [])["state"], "syncing")
+        self.assertEqual(self.ev(commit(seconds_ago=300), [])["state"], "not_started")
+
+    def test_workflow_problems_win(self):
+        self.assertEqual(self.ev(commit(), [run()], "missing")["state"], "missing")
+        self.assertEqual(self.ev(commit(), [run()], "disabled_manually")["state"], "disabled")
+
+    def test_no_schema_commit_is_ok(self):
+        self.assertEqual(self.ev(None, [])["state"], "ok")
+
+    def test_no_pr_link_without_a_pr_number(self):
+        self.assertNotIn("pr", self.ev(commit(message="plain"), [run()])["links"])
+
+
+class FetchTests(unittest.TestCase):
+    def setUp(self):
+        sync_status._cache.update(at=0.0, key=None, value=None)
+        for target, value in (("SCHEMA_REPO_OWNER", "o"), ("SCHEMA_REPO_NAME", "r")):
+            p = patch.object(github, target, value)
+            p.start(); self.addCleanup(p.stop)
+        p = patch.object(github, "_get_headers", return_value={})
+        p.start(); self.addCleanup(p.stop)
+
+    def _routes(self, wf, commits, runs):
+        def get(url, **kw):
+            if url.endswith("/runs"):
+                return runs
+            if "/actions/workflows/" in url:
+                return wf
+            return commits
+        return patch.object(sync_status.requests, "get", side_effect=get)
+
+    def test_no_actions_permission_hides_the_chip(self):
+        with self._routes(resp(403), resp(200, []), resp(403)):
+            self.assertEqual(sync_status.fetch_sync_status()["state"], "hidden")
+
+    def test_missing_workflow(self):
+        with self._routes(resp(404), resp(200, []), resp(404)):
+            self.assertEqual(sync_status.fetch_sync_status()["state"], "missing")
+
+    def test_network_error_is_unknown(self):
+        with patch.object(sync_status.requests, "get", side_effect=requests.exceptions.ConnectionError("x")):
+            self.assertEqual(sync_status.fetch_sync_status()["state"], "unknown")
+
+    def test_full_happy_path_and_cache(self):
+        c = [{"sha": "abc", "html_url": "u", "commit": {"message": "m", "committer": {"date": iso(0)}}}]
+        runs = resp(200, {"workflow_runs": [run("abc")]})
+        with self._routes(resp(200, {"state": "active"}), resp(200, c), runs) as get:
+            self.assertEqual(sync_status.get_sync_status()["state"], "ok")
+            calls = get.call_count
+            sync_status.get_sync_status()
+            self.assertEqual(get.call_count, calls)  # second call served from the cache
+        self.assertEqual(calls, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
