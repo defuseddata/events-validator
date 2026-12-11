@@ -283,3 +283,12 @@ class ThirdReviewTests(unittest.TestCase):
     def test_pattern_has_no_anchors_so_match_cannot_be_misused(self):
         self.assertIsNone(workspace.WORKSPACE_PATTERN.fullmatch("foo\n"))
         self.assertEqual(workspace.WORKSPACE_PATTERN.pattern.count("$"), 0)
+
+
+class FourthReviewTests(unittest.TestCase):
+    def test_stored_empty_workspace_is_default_so_selecting_default_keeps_the_draft(self):
+        for stored in ("", None):
+            state = AttrDict(workspace=stored, event_name="purchase", schema={"x": 1})
+            with patch.object(st, "session_state", state):
+                workspace.set_current_workspace("default")
+            self.assertEqual(state["event_name"], "purchase", repr(stored))

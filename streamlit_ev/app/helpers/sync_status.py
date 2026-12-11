@@ -67,7 +67,8 @@ def evaluate(
     if commit is None:
         return result(OK, "No schema changes to sync.")
 
-    run = next((r for r in runs if r.get("head_sha") == commit["sha"]), None)
+    # A push run carries the push tip, which is the schema commit or a later one.
+    run = next((r for r in runs if r.get("head_sha") == commit["sha"] or r.get("contains_commit")), None)
     if run is None:
         age = (now - _parse_time(commit["date"])).total_seconds()
         if age > NOT_STARTED_AFTER_SECONDS:
@@ -85,6 +86,21 @@ def evaluate(
 def _api(path: str, params: Optional[Dict[str, Any]] = None) -> requests.Response:
     url = f"{github.GITHUB_API_BASE}/repos/{github.SCHEMA_REPO_OWNER}/{github.SCHEMA_REPO_NAME}/{path}"
     return requests.get(url, headers=github._get_headers(), params=params, timeout=10)
+
+
+def _mark_runs_containing(sha: str, runs: List[Dict[str, Any]]) -> None:
+    """Flag runs whose head is the commit or a descendant of it (rebase merges and pushes of
+    several commits run on the push tip, not on the schema commit)."""
+    for r in runs:
+        head = r.get("head_sha")
+        if not head:
+            continue
+        try:
+            c = _api(f"compare/{sha}...{head}", {"per_page": 1})
+            if c.status_code == 200 and c.json().get("status") in ("ahead", "identical"):
+                r["contains_commit"] = True
+        except (requests.exceptions.RequestException, ValueError):
+            pass
 
 
 def fetch_sync_status(branch: Optional[str] = None) -> Dict[str, Any]:
@@ -122,6 +138,8 @@ def fetch_sync_status(branch: Optional[str] = None) -> Dict[str, Any]:
             if rr.status_code != 200:
                 return {"state": UNKNOWN, "detail": f"GitHub answered {rr.status_code}.", "links": {}}
             runs = rr.json().get("workflow_runs", [])
+            if commit and not any(r.get("head_sha") == commit["sha"] for r in runs):
+                _mark_runs_containing(commit["sha"], runs[:3])
         return evaluate(commit, runs, workflow_state)
     except (requests.exceptions.RequestException, ValueError, KeyError) as e:
         return {"state": UNKNOWN, "detail": f"Could not read the sync status: {e}", "links": {}}

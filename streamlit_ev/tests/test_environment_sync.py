@@ -10,6 +10,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../app"
 
 from helpers import environment, github, sync_status
 
+sync_status_evaluate = sync_status.evaluate
 NOW = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
 
 
@@ -56,21 +57,38 @@ class ClassifyTests(unittest.TestCase):
 
 
 class DiffTests(unittest.TestCase):
-    def _differs(self, status, files):
-        payload = {"files": [{"filename": f} for f in files]}
+    def _differs(self, files, workspace="default", status=200, pages=None):
+        pages = pages or [files]
+        responses = [resp(status, {"files": [{"filename": f} for f in page]}) for page in pages]
         with patch.object(github, "_get_headers", return_value={}), \
              patch.object(github, "SCHEMA_REPO_PATH", "schemas"), \
-             patch.object(environment.requests, "get", return_value=resp(status, payload)):
-            return environment.branch_differs_from_default("feat", "main")
+             patch.object(environment.requests, "get", side_effect=responses) as get:
+            result = environment.branch_differs_from_default("feat", "main", workspace)
+        self._calls = get.call_count
+        return result
 
-    def test_schema_change_counts(self):
-        self.assertTrue(self._differs(200, ["schemas/demo-b/a.json"]))
+    def test_default_counts_only_its_own_files(self):
+        self.assertTrue(self._differs(["schemas/a.json"]))
+        self.assertFalse(self._differs(["schemas/demo-b/a.json"]))  # another workspace
 
-    def test_other_files_do_not(self):
-        self.assertFalse(self._differs(200, ["README.md", "workspaces.json"]))
+    def test_workspace_counts_only_its_folder(self):
+        self.assertTrue(self._differs(["schemas/demo-b/a.json"], "demo-b"))
+        self.assertFalse(self._differs(["schemas/a.json", "schemas/other/a.json"], "demo-b"))
+
+    def test_other_files_do_not_count(self):
+        self.assertFalse(self._differs(["README.md", "workspaces.json"]))
 
     def test_error_is_unknown(self):
-        self.assertIsNone(self._differs(404, []))
+        self.assertIsNone(self._differs([], status=404))
+
+    def test_match_on_a_later_page_is_found(self):
+        page1 = [f"docs/{i}.md" for i in range(100)]
+        self.assertTrue(self._differs(None, pages=[page1, ["schemas/a.json"]]))
+        self.assertEqual(self._calls, 2)
+
+    def test_truncated_list_without_a_match_is_unknown(self):
+        page = [f"docs/{i}.md" for i in range(100)]
+        self.assertIsNone(self._differs(None, pages=[page, page, page]))
 
 
 class EvaluateTests(unittest.TestCase):
@@ -143,6 +161,37 @@ class FetchTests(unittest.TestCase):
     def test_network_error_is_unknown(self):
         with patch.object(sync_status.requests, "get", side_effect=requests.exceptions.ConnectionError("x")):
             self.assertEqual(sync_status.fetch_sync_status()["state"], "unknown")
+
+    def test_rebase_merge_run_on_a_descendant_still_matches(self):
+        c = [{"sha": "abc", "html_url": "u", "commit": {"message": "m", "committer": {"date": iso(0)}}}]
+        runs = resp(200, {"workflow_runs": [run("tip")]})  # push tip, not the schema commit
+
+        def get(url, **kw):
+            if "/compare/" in url:
+                return resp(200, {"status": "ahead"})
+            if url.endswith("/runs"):
+                return runs
+            if "/actions/workflows/" in url:
+                return resp(200, {"state": "active"})
+            return resp(200, c)
+        with patch.object(sync_status.requests, "get", side_effect=get):
+            self.assertEqual(sync_status.fetch_sync_status()["state"], "ok")
+
+    def test_unrelated_run_does_not_match(self):
+        c = [{"sha": "abc", "html_url": "u", "commit": {"message": "m", "committer": {"date": "2026-12-11T11:50:00Z"}}}]
+
+        def get(url, **kw):
+            if "/compare/" in url:
+                return resp(200, {"status": "behind"})
+            if url.endswith("/runs"):
+                return resp(200, {"workflow_runs": [run("older")]})
+            if "/actions/workflows/" in url:
+                return resp(200, {"state": "active"})
+            return resp(200, c)
+        fixed_now = lambda: NOW
+        with patch.object(sync_status.requests, "get", side_effect=get), \
+             patch.object(sync_status, "evaluate", lambda c, r, w, now=None: sync_status_evaluate(c, r, w, NOW)):
+            self.assertEqual(sync_status.fetch_sync_status()["state"], "not_started")
 
     def test_full_happy_path_and_cache(self):
         c = [{"sha": "abc", "html_url": "u", "commit": {"message": "m", "committer": {"date": iso(0)}}}]

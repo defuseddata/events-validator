@@ -92,7 +92,7 @@ def set_current_workspace(workspace: str) -> None:
     (discard and switch / stay); this function does not.
     """
     validate_workspace(workspace)
-    if st.session_state.get(_SESSION_KEY, DEFAULT_WORKSPACE) == workspace:
+    if get_current_workspace() == workspace:
         return
     st.session_state[_SESSION_KEY] = workspace
     reset_session_caches()
