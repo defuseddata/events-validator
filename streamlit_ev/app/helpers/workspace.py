@@ -103,3 +103,27 @@ def join_path(base: str, name: str, workspace: Optional[str] = None) -> str:
     """Build `<base>/<ws>/<name>` (default: `<base>/<name>`); an empty base is skipped."""
     parts = [p for p in (base, folder(workspace), name) if p]
     return "/".join(parts)
+
+
+def parse_workspaces(data) -> list:
+    """Turn the content of `workspaces.json` into the list of workspaces to offer.
+
+    Expected shape: {"workspaces": [{"id": "demo-b", "name": "Demo B"}, ...]}.
+    `default` always comes first and always exists (it is the pre-workspace layout), so a
+    missing file (`data` is None) means "only default". Entries with an invalid or duplicate
+    id, or an id of `default`, are skipped instead of breaking the whole list.
+    Returns: [{"id": ..., "name": ...}, ...]
+    """
+    result = [{"id": DEFAULT_WORKSPACE, "name": DEFAULT_WORKSPACE}]
+    entries = data.get("workspaces") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return result
+    seen = {DEFAULT_WORKSPACE}
+    for entry in entries:
+        ws_id = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(ws_id, str) or ws_id in seen or not WORKSPACE_PATTERN.fullmatch(ws_id):
+            continue
+        name = entry.get("name")
+        result.append({"id": ws_id, "name": name.strip() if isinstance(name, str) and name.strip() else ws_id})
+        seen.add(ws_id)
+    return result

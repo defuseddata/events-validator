@@ -295,6 +295,42 @@ def read_repo_json(branch: str = DEFAULT_BRANCH) -> Dict[str, Any]:
         return {}
 
 
+WORKSPACES_FILE = "workspaces.json"  # repo root, outside schemas/ (never synced to GCS)
+
+
+def read_workspaces_file(branch: str = DEFAULT_BRANCH) -> Optional[Dict[str, Any]]:
+    """
+    Read `workspaces.json` from the repo root.
+
+    Returns:
+        The parsed content, or None when the file does not exist (an install without
+        workspaces: only `default`).
+
+    Raises:
+        GitHubListError: If the file cannot be fetched or is not valid JSON. A broken list
+            must not look like "no workspaces", so it is an error, not a fallback.
+            A 404 counts as "file missing" only if the branch itself is accessible
+            (GitHub also answers 404 for a bad token on a private repo).
+    """
+    if not is_configured():
+        return None
+
+    url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{WORKSPACES_FILE}"
+    try:
+        response = requests.get(url, headers=_get_headers(), params={"ref": branch}, timeout=10)
+        if response.status_code == 404 and _branch_is_accessible(branch):
+            return None
+        response.raise_for_status()
+        content = base64.b64decode(response.json()["content"]).decode("utf-8")
+        return json.loads(content)
+    except requests.exceptions.RequestException as e:
+        print(f"Error reading {WORKSPACES_FILE}: {e}")
+        raise GitHubListError(f"Could not read {WORKSPACES_FILE}: {_auth_hint(e) or e}") from e
+    except (json.JSONDecodeError, KeyError, UnicodeDecodeError) as e:
+        print(f"Error parsing {WORKSPACES_FILE}: {e}")
+        raise GitHubListError(f"{WORKSPACES_FILE} is not valid: {e}") from e
+
+
 def get_file_sha(file_path: str, branch: str = DEFAULT_BRANCH) -> Optional[str]:
     """
     Get the SHA of a file (required for updates).

@@ -116,6 +116,18 @@ def listAllSchemas():
         print(f"Error listing schemas: {e}")
         return []
 
+def listWorkspaceFolders():
+    """Top-level folders of the bucket (candidate workspaces; names are validated by the caller)."""
+    bucket = get_bucket()
+    if not bucket: return []
+    try:
+        blobs = bucket.list_blobs(delimiter="/")
+        list(blobs)  # prefixes are filled in while the listing is consumed
+        return sorted(p.rstrip("/") for p in blobs.prefixes)
+    except Exception as e:
+        print(f"Error listing workspace folders: {e}")
+        return []
+
 def readSchemaToJson(schema_name, folder=None):
     bucket = get_bucket()
     if not bucket: return {}
