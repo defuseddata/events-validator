@@ -7,7 +7,7 @@ const { checkWithSchema } = require('./helpers/validationHelpers.js');
 const { logPassed } = require('./helpers/loggingHelpers.js');
 const { errorLogEntries, validLogEntries, validFieldsEntries } = require('./helpers/loggingHelpers.js');
 const { loadJsonFromGCS, logEventsToBigquery, BQ_DATASET, BQ_TABLE, BUCKET_NAME  } = require('./helpers/cloudHelpers.js');
-const { getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace } = require('./helpers/requestHelpers.js');
+const { DEFAULT_WORKSPACE, getDefaultAlias, getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace } = require('./helpers/requestHelpers.js');
 
 const eventNameAttrEnv = process.env.EVENT_NAME_ATTRIBUTE;
 const eventNameAttribute = (eventNameAttrEnv ? eventNameAttrEnv.trim() : 'event_name');
@@ -43,10 +43,19 @@ exports.validateEvent = (req, res) => {
     return res.status(400).send({ status: 'invalid_request', message: `Missing eventNameAttribute "${eventNameAttribute}" in payload` });
   }
 
-  const { workspace, error: workspaceError } = getWorkspace(req);
+  const { workspace: requestedWorkspace, error: workspaceError } = getWorkspace(req);
   if (workspaceError) {
     console.error('Invalid workspace in request path:', req.path);
     return res.status(400).send({ status: 'invalid_request', message: workspaceError });
+  }
+  let workspace = requestedWorkspace;
+  if (workspace === DEFAULT_WORKSPACE) {
+    const { target, error: aliasError } = getDefaultAlias(process.env.DEFAULT_WORKSPACE_TARGET);
+    if (aliasError) {
+      console.error(aliasError);
+      return res.status(500).send({ status: 'misconfigured', message: 'Validator configuration error' });
+    }
+    if (target) workspace = target;
   }
   if (!isSafeEventName(eventName)) {
     console.error('Invalid event name:', eventName);

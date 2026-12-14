@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace } = require('../helpers/requestHelpers.js');
+const { getDefaultAlias, getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace } = require('../helpers/requestHelpers.js');
 
 test('no workspace segment means the default workspace', () => {
   for (const path of ['/eventsValidator', '/eventsValidator/', '/', '', '/anything']) {
@@ -42,4 +42,18 @@ test('workspace is added to rows only for non-default workspaces', () => {
   assert.equal(tagWorkspace(rows, 'default'), rows);
   assert.deepEqual(tagWorkspace(rows, 'team-a'), [{ event_id: '1', workspace: 'team-a' }]);
   assert.deepEqual(rows, [{ event_id: '1' }], 'input rows are not mutated');
+});
+
+test('default alias: empty means none, a valid workspace name is the target', () => {
+  for (const v of [undefined, null, '', '   ']) assert.deepEqual(getDefaultAlias(v), { target: null, error: null }, String(v));
+  assert.deepEqual(getDefaultAlias('demo-b'), { target: 'demo-b', error: null });
+  assert.deepEqual(getDefaultAlias(' demo-b '), { target: 'demo-b', error: null });
+});
+
+test('default alias: an invalid value is an error, not a silent fallback', () => {
+  for (const v of ['default', 'Demo B', '-x', 'a/b', '..', 'x'.repeat(64), 'go ing']) {
+    const r = getDefaultAlias(v);
+    assert.equal(r.target, null, v);
+    assert.ok(r.error, v);
+  }
 });

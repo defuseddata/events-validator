@@ -46,6 +46,27 @@ function isSafeEventName(name) {
   );
 }
 
+/**
+ * Optional alias for the default workspace (env DEFAULT_WORKSPACE_TARGET).
+ *
+ * Used after the schemas of an existing install were moved from the bucket root into a named
+ * workspace: requests that address `default` (no workspace in the path, or /default) are then
+ * served from that workspace, so senders do not have to change their URL.
+ *
+ * An empty value means no alias. A value that is not a valid workspace name is a configuration
+ * error and is reported, never silently ignored (falling back to the bucket root would change
+ * where schemas are read from).
+ * @returns {{target: string|null, error: string|null}}
+ */
+function getDefaultAlias(value) {
+  const target = typeof value === 'string' ? value.trim() : '';
+  if (target === '') return { target: null, error: null };
+  if (target === DEFAULT_WORKSPACE || !WORKSPACE_RE.test(target)) {
+    return { target: null, error: `Invalid DEFAULT_WORKSPACE_TARGET: ${JSON.stringify(target)}` };
+  }
+  return { target, error: null };
+}
+
 /** Object name of a schema inside the schema bucket. */
 function schemaObjectPath(workspace, eventName) {
   return workspace === DEFAULT_WORKSPACE ? `${eventName}.json` : `${workspace}/${eventName}.json`;
@@ -61,4 +82,4 @@ function tagWorkspace(entries, workspace) {
   return entries.map((entry) => ({ ...entry, workspace }));
 }
 
-module.exports = { DEFAULT_WORKSPACE, getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace };
+module.exports = { DEFAULT_WORKSPACE, getDefaultAlias, getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace };
