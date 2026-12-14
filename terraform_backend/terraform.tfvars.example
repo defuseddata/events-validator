@@ -30,3 +30,7 @@ backend_max_instances = 10
 # schema_repo_owner        = "your-org"
 # schema_repo_name         = "event-schemas"
 # enable_branch_protection = false # Set to true if you have GitHub Pro or a Public repo
+
+# Optional: serve the default workspace (no workspace in the URL) from this workspace after
+# moving the schemas from the bucket root into schemas/<name>/. Leave empty to keep the root layout.
+# default_workspace_target = ""

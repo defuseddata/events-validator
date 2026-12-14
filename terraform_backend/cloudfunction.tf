@@ -57,6 +57,7 @@ resource "google_cloudfunctions2_function" "function" {
       LOG_VALID_FIELDS = var.LOG_VALID_FIELDS_FLAG
       LOG_PAYLOAD_WHEN_ERROR = var.LOG_PAYLOAD_WHEN_ERROR_FLAG
       LOG_PAYLOAD_WHEN_VALID = var.LOG_PAYLOAD_WHEN_VALID_FLAG
+      DEFAULT_WORKSPACE_TARGET = var.default_workspace_target
     }
   }
   
