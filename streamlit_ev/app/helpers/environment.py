@@ -54,6 +54,10 @@ COMPARE_PAGES = 3  # 100 files per page; the compare API lists at most 300 files
 def _in_workspace(filename: str, root: str, is_default: bool) -> bool:
     """Is `filename` a schema file of the workspace whose folder is `root`?
     The default workspace owns only the files directly in the root, not the sub-folders."""
+    # Only .json files are published by the sync (this also rules out the empty
+    # previous_filename of a non-renamed file when the schema path is the repo root).
+    if not filename.endswith(".json"):
+        return False
     prefix = f"{root}/" if root else ""
     if not filename.startswith(prefix):
         return False
@@ -69,7 +73,6 @@ def branch_differs_from_default(branch: str, default_branch: str, workspace: Opt
     is_default = workspace == DEFAULT_WORKSPACE
     url = (f"{github.GITHUB_API_BASE}/repos/{github.SCHEMA_REPO_OWNER}/{github.SCHEMA_REPO_NAME}"
            f"/compare/{default_branch}...{branch}")
-    seen = 0
     try:
         for page in range(1, COMPARE_PAGES + 1):
             r = requests.get(url, headers=github._get_headers(),
@@ -80,7 +83,6 @@ def branch_differs_from_default(branch: str, default_branch: str, workspace: Opt
             if any(_in_workspace(f.get("filename", ""), root, is_default) or
                    _in_workspace(f.get("previous_filename", ""), root, is_default) for f in files):
                 return True
-            seen += len(files)
             if len(files) < 100:
                 return False
     except (requests.exceptions.RequestException, ValueError):

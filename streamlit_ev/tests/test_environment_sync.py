@@ -57,11 +57,11 @@ class ClassifyTests(unittest.TestCase):
 
 
 class DiffTests(unittest.TestCase):
-    def _differs(self, files, workspace="default", status=200, pages=None):
+    def _differs(self, files, workspace="default", status=200, pages=None, repo_path="schemas"):
         pages = pages or [files]
         responses = [resp(status, {"files": [{"filename": f} for f in page]}) for page in pages]
         with patch.object(github, "_get_headers", return_value={}), \
-             patch.object(github, "SCHEMA_REPO_PATH", "schemas"), \
+             patch.object(github, "SCHEMA_REPO_PATH", repo_path), \
              patch.object(environment.requests, "get", side_effect=responses) as get:
             result = environment.branch_differs_from_default("feat", "main", workspace)
         self._calls = get.call_count
@@ -77,6 +77,17 @@ class DiffTests(unittest.TestCase):
 
     def test_other_files_do_not_count(self):
         self.assertFalse(self._differs(["README.md", "workspaces.json"]))
+
+    def test_only_json_files_count(self):
+        # Inside the schema folder, but the sync does not publish them.
+        self.assertFalse(self._differs(["schemas/README.md", "schemas/demo-b/notes.txt"]))
+        self.assertFalse(self._differs(["schemas/demo-b/README.md"], "demo-b"))
+        self.assertTrue(self._differs(["schemas/demo-b/repo.json"], "demo-b"))
+
+    def test_repo_root_schema_path_ignores_non_schema_files(self):
+        # SCHEMA_REPO_PATH empty: the root holds README, workflows, ... next to the schemas.
+        self.assertFalse(self._differs(["README.md", ".github/workflows/x.yml"], repo_path=""))
+        self.assertTrue(self._differs(["a.json"], repo_path=""))
 
     def test_error_is_unknown(self):
         self.assertIsNone(self._differs([], status=404))
