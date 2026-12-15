@@ -479,6 +479,10 @@ if [[ "$CUSTOMIZE_ADVANCED" =~ ^[Yy] ]]; then
 
     read -p "Log full payload when validation passes? (y/N) " INPUT_LOG_PASS
     if [[ "$INPUT_LOG_PASS" =~ ^[Yy] ]]; then LOG_PAYLOAD_VALID="true"; else LOG_PAYLOAD_VALID="false"; fi
+
+    echo "Value/regex checks can log the value that was received (it may contain personal data)."
+    read -p "Log the received value in error details? Answer n to log [hidden] instead (Y/n) " INPUT_LOG_ACTUAL
+    if [[ "$INPUT_LOG_ACTUAL" =~ ^[Nn] ]]; then LOG_ACTUAL_VALUES="false"; else LOG_ACTUAL_VALUES="true"; fi
 else
     echo -e "${YELLOW}Using default Payload & Logging settings.${NC}"
     EVENT_NAME_ATTR="event_name"
@@ -486,6 +490,7 @@ else
     LOG_VALID_FIELDS="true"
     LOG_PAYLOAD_ERROR="true"
     LOG_PAYLOAD_VALID="false"
+    LOG_ACTUAL_VALUES="true"
 fi
 
 # Backend Configuration Gen
@@ -504,6 +509,7 @@ EVENT_DATA_PATH             = "$EVENT_DATA_PATH"
 LOG_VALID_FIELDS_FLAG       = $LOG_VALID_FIELDS
 LOG_PAYLOAD_WHEN_ERROR_FLAG = $LOG_PAYLOAD_ERROR
 LOG_PAYLOAD_WHEN_VALID_FLAG = $LOG_PAYLOAD_VALID
+LOG_ACTUAL_VALUES_FLAG      = $LOG_ACTUAL_VALUES
 
 backend_min_instances = $BACKEND_MIN_INST
 backend_max_instances = $BACKEND_MAX_INST

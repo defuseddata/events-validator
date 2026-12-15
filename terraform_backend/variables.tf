@@ -44,6 +44,12 @@ variable "LOG_VALID_FIELDS_FLAG" {
   type        = bool
 }
 
+variable "LOG_ACTUAL_VALUES_FLAG" {
+  description = "Log the received value in `actual` for value / value_contains / regex errors? false logs [hidden] instead. Not retroactive: rows already in BigQuery keep their values. (true/false)"
+  type        = bool
+  default     = true
+}
+
 variable "default_workspace_target" {
   description = <<-EOT
     Optional alias for the default workspace. When set, requests that address `default`

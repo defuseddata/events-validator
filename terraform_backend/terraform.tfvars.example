@@ -15,6 +15,8 @@ EVENT_DATA_PATH        = "data"
 LOG_VALID_FIELDS_FLAG  = true
 LOG_PAYLOAD_WHEN_ERROR_FLAG = true
 LOG_PAYLOAD_WHEN_VALID_FLAG = false
+# false = value / value_contains / regex errors log "[hidden]" instead of the received value
+LOG_ACTUAL_VALUES_FLAG = true
 
 # Deletion Safeguards (Recommended for production)
 deletion_protection   = true
