@@ -190,7 +190,7 @@ Configure these flags in `terraform_backend/terraform.tfvars` to balance visibil
 | `LOG_VALID_FIELDS_FLAG` | Logs every single validated field (even if correct). |
 | `LOG_PAYLOAD_WHEN_ERROR_FLAG` | Attaches the full JSON payload when an error is found. |
 | `LOG_PAYLOAD_WHEN_VALID_FLAG` | Attaches the full JSON payload for successful events. |
-| `LOG_ACTUAL_VALUES_FLAG` | Default `true`. With `false`, `value`, `value_contains` and `regex` errors log `[hidden]` in `actual` instead of the received value (type and length errors are unaffected). Does not affect the payload flags above. |
+| `LOG_ACTUAL_VALUES_FLAG` | Default `true`. With `false`, `value`, `value_contains` and `regex` errors log `[hidden]` in `actual` instead of the received value (type and length errors are unaffected). Does not affect the payload flags above: to keep received values out of BigQuery entirely, also set both payload flags to `false`. Not retroactive (existing rows keep their values). |
 
 ---
 

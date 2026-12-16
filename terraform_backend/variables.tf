@@ -45,7 +45,7 @@ variable "LOG_VALID_FIELDS_FLAG" {
 }
 
 variable "LOG_ACTUAL_VALUES_FLAG" {
-  description = "Log the received value in `actual` for value / value_contains / regex errors? false logs [hidden] instead. Not retroactive: rows already in BigQuery keep their values. (true/false)"
+  description = "Log the received value in `actual` for value / value_contains / regex errors? false logs [hidden] instead. Does not cover the payload (event_data): to keep received values out of BigQuery also set LOG_PAYLOAD_WHEN_ERROR_FLAG and LOG_PAYLOAD_WHEN_VALID_FLAG to false. Not retroactive: rows already in BigQuery keep their values. (true/false)"
   type        = bool
   default     = true
 }

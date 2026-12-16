@@ -481,6 +481,7 @@ if [[ "$CUSTOMIZE_ADVANCED" =~ ^[Yy] ]]; then
     if [[ "$INPUT_LOG_PASS" =~ ^[Yy] ]]; then LOG_PAYLOAD_VALID="true"; else LOG_PAYLOAD_VALID="false"; fi
 
     echo "Value/regex checks can log the value that was received (it may contain personal data)."
+    echo "Note: the full payload logged by the two payload questions above also contains it."
     read -p "Log the received value in error details? Answer n to log [hidden] instead (Y/n) " INPUT_LOG_ACTUAL
     if [[ "$INPUT_LOG_ACTUAL" =~ ^[Nn] ]]; then LOG_ACTUAL_VALUES="false"; else LOG_ACTUAL_VALUES="true"; fi
 else
