@@ -1,0 +1,192 @@
+name: Migrate default schemas to a workspace
+
+# One-time, opt-in migration of an existing install: moves the schemas that live directly in
+# schemas/ (the "default" workspace) into schemas/<workspace>/. It runs in two separate steps
+# so that the validator never misses a schema:
+#
+#   1. copy    - adds schemas/<workspace>/ with a copy of every schemas/*.json and lists the
+#                workspace in workspaces.json (so the UI offers it). Nothing is removed.
+#                Merge the PR; the sync workflow uploads the copies to the bucket.
+#   2. (outside this workflow) set `default_workspace_target = "<workspace>"` in terraform.tfvars
+#      and apply the function, so requests for `default` are served from the workspace.
+#   3. cleanup - removes the originals from schemas/ once the copies are identical and the
+#                workspace is listed in workspaces.json.
+#
+# Both steps only push a branch and print a link that opens the pull request (one click). The
+# workflow never creates the PR itself, so no repository setting has to be loosened. Start with
+# dry_run (the default) to see what would change.
+
+on:
+  workflow_dispatch:
+    inputs:
+      workspace:
+        description: 'Name of the workspace that receives the default schemas (e.g. demo-b)'
+        required: true
+        type: string
+      step:
+        description: 'copy first; cleanup only after the alias is active'
+        required: true
+        type: choice
+        options:
+          - copy
+          - cleanup
+        default: copy
+      dry_run:
+        description: 'Only list what would change'
+        required: true
+        type: boolean
+        default: true
+      alias_is_active:
+        description: 'cleanup only: I set default_workspace_target to this workspace and checked a test event'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: migrate-default
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  SCHEMA_PATH: schemas
+
+jobs:
+  migrate:
+    name: Migrate (${{ inputs.step }}${{ inputs.dry_run && ', dry run' || '' }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run migration step
+        env:
+          WORKSPACE: ${{ inputs.workspace }}
+          STEP: ${{ inputs.step }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ALIAS_IS_ACTIVE: ${{ inputs.alias_is_active }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CURRENT_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C   # [a-z] must not match uppercase letters in other locales
+          shopt -s nullglob
+
+          fail() { echo "::error::$1"; exit 1; }
+
+          # workspaces.json (repo root) is the list the UI offers. A workspace missing from it
+          # cannot be opened there. PYMODE=check exits 0 when listed, 3 when not, 2 when the file
+          # is unusable; PYMODE=add lists the workspace (creating the file if needed).
+          WS_SCRIPT=$(cat <<'PY'
+          import json, os, sys
+          path, ws, mode = 'workspaces.json', os.environ['WORKSPACE'], os.environ['PYMODE']
+          data = {}
+          if os.path.exists(path):
+              try:
+                  data = json.load(open(path))
+              except ValueError as e:
+                  print(f"{path} is not valid JSON ({e}); fix it first."); sys.exit(2)
+              if not isinstance(data, dict) or not isinstance(data.get('workspaces', []), list):
+                  print(f'{path} has an unexpected shape (expected {{"workspaces": [...]}}); fix it first.'); sys.exit(2)
+          entries = data.setdefault('workspaces', [])
+          listed = any(isinstance(e, dict) and e.get('id') == ws for e in entries)
+          if mode == 'check':
+              sys.exit(0 if listed else 3)
+          if not listed:
+              entries.append({'id': ws, 'name': ws})
+              with open(path, 'w') as f:
+                  json.dump(data, f, indent=2); f.write('\n')
+          PY
+          )
+
+          [ "$CURRENT_BRANCH" = "$DEFAULT_BRANCH" ] || fail "Run this workflow on $DEFAULT_BRANCH (it ran on $CURRENT_BRANCH)."
+          [[ "$WORKSPACE" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || fail "Invalid workspace name '$WORKSPACE': use lowercase letters, digits, '-' and '_' (max 63 characters)."
+          [ "$WORKSPACE" != "default" ] || fail "'default' cannot be the target: pick the name of a real workspace."
+
+          SRC="$SCHEMA_PATH"
+          DST="$SCHEMA_PATH/$WORKSPACE"
+          root_files=("$SRC"/*.json)
+          dest_files=("$DST"/*.json)
+          BRANCH="migrate-default/$WORKSPACE-$STEP"
+
+          [ ${#root_files[@]} -gt 0 ] || fail "No schemas directly in $SRC/: nothing to migrate (already done?)."
+
+          if [ "$STEP" = "copy" ]; then
+            [ ${#dest_files[@]} -eq 0 ] || fail "$DST/ already contains schemas; refusing to overwrite them."
+            echo "Would copy ${#root_files[@]} file(s) from $SRC/ to $DST/:"
+            printf '  %s\n' "${root_files[@]}"
+            rc=0; PYMODE=check python3 -c "$WS_SCRIPT" || rc=$?
+            [ $rc -ne 2 ] || fail "workspaces.json cannot be updated."
+            if [ $rc -eq 0 ]; then
+              echo "workspaces.json already lists '$WORKSPACE'."
+            else
+              echo "Would add '$WORKSPACE' to workspaces.json (created if missing), so the UI offers it."
+            fi
+          elif [ "$STEP" = "cleanup" ]; then
+            [ "$ALIAS_IS_ACTIVE" = "true" ] || fail "Cleanup removes the originals the validator reads while no alias is set. Set default_workspace_target to '$WORKSPACE', check a test event, then tick alias_is_active."
+            [ ${#dest_files[@]} -gt 0 ] || fail "$DST/ has no schemas: run the copy step first."
+            rc=0; PYMODE=check python3 -c "$WS_SCRIPT" || rc=$?
+            [ $rc -ne 2 ] || fail "workspaces.json cannot be read."
+            [ $rc -eq 0 ] || fail "'$WORKSPACE' is not listed in workspaces.json: after the cleanup the UI could not open these schemas. Add it (the copy step does) and merge that first."
+            problems=0
+            for f in "${root_files[@]}"; do
+              if [ ! -f "$DST/$(basename "$f")" ]; then
+                echo "::error::$f has no copy in $DST/"; problems=1
+              elif ! cmp -s "$f" "$DST/$(basename "$f")"; then
+                echo "::error::$f differs from its copy in $DST/ (merge the copy again or reconcile first)"; problems=1
+              fi
+            done
+            [ $problems -eq 0 ] || fail "Not every original has an identical copy; nothing was removed."
+            echo "Would remove ${#root_files[@]} original file(s) from $SRC/ (all have identical copies in $DST/):"
+            printf '  %s\n' "${root_files[@]}"
+          else
+            fail "Unknown step '$STEP'."
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: nothing was changed."
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            fail "Branch $BRANCH already exists: finish or delete it first."
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+
+          if [ "$STEP" = "copy" ]; then
+            mkdir -p "$DST"
+            cp "${root_files[@]}" "$DST/"
+            PYMODE=add python3 -c "$WS_SCRIPT"
+            git add "$DST" workspaces.json
+            TITLE="Copy default schemas to workspace '$WORKSPACE'"
+            BODY="Adds a copy of every \`$SRC/*.json\` to \`$DST/\` and lists \`$WORKSPACE\` in \`workspaces.json\` so the UI offers it. Nothing is removed, so the validator keeps working.
+
+          After merging: wait for the sync workflow, set \`default_workspace_target = \"$WORKSPACE\"\` in terraform.tfvars, apply the function, send a test event to the old URL, then run this workflow again with step=cleanup."
+          else
+            git rm -q "${root_files[@]}"
+            TITLE="Remove default schemas moved to workspace '$WORKSPACE'"
+            BODY="Removes the originals from \`$SRC/\`; identical copies exist in \`$DST/\`. The sync workflow deletes them from the bucket root after the merge.
+
+          Requires the alias \`default_workspace_target = \"$WORKSPACE\"\` to be active."
+          fi
+
+          git commit -q -m "$TITLE"
+          git push -q origin "$BRANCH"
+
+          # The workflow does not open the PR (that needs a repository setting that also lets
+          # workflows approve PRs). It prints a link with the title and description filled in.
+          PR_URL=$(TITLE="$TITLE" BODY="$BODY" BRANCH="$BRANCH" python3 -c "
+          import os, urllib.parse
+          q = urllib.parse.urlencode({'expand': 1, 'title': os.environ['TITLE'], 'body': os.environ['BODY']}, quote_via=urllib.parse.quote)
+          print(os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/compare/' + os.environ['DEFAULT_BRANCH'] + '...' + os.environ['BRANCH'] + '?' + q)
+          ")
+          echo "Branch $BRANCH pushed. Open the pull request: $PR_URL"
+          {
+            echo "### Branch \`$BRANCH\` is ready"
+            echo
+            echo "**[Open the pull request]($PR_URL)**"
+          } >> "$GITHUB_STEP_SUMMARY"
