@@ -57,9 +57,10 @@ def clear_cache():
     _cache.clear()
 
 
-def _in_workspace(filename: str, root: str, is_default: bool) -> bool:
+def _in_workspace(filename: str, root: str) -> bool:
     """Is `filename` a schema file of the workspace whose folder is `root`?
-    The default workspace owns only the files directly in the root, not the sub-folders."""
+    A workspace owns only the files directly in its folder: the sync and the validator
+    do not publish anything deeper (for `default` that includes the other workspaces)."""
     # Only .json files are published by the sync (this also rules out the empty
     # previous_filename of a non-renamed file when the schema path is the repo root).
     if not filename.endswith(".json"):
@@ -67,16 +68,15 @@ def _in_workspace(filename: str, root: str, is_default: bool) -> bool:
     prefix = f"{root}/" if root else ""
     if not filename.startswith(prefix):
         return False
-    return not (is_default and "/" in filename[len(prefix):])
+    return "/" not in filename[len(prefix):]
 
 
 def branch_differs_from_default(branch: str, default_branch: str, workspace: Optional[str] = None) -> Optional[bool]:
     """True if the schema files of `workspace` (default: the current one) differ between the
     branches; None if unknown (request failed, or the file list is cut off without a match)."""
-    from helpers.workspace import get_current_workspace, DEFAULT_WORKSPACE
+    from helpers.workspace import get_current_workspace
     workspace = workspace or get_current_workspace()
     root = github._repo_path(workspace=workspace)
-    is_default = workspace == DEFAULT_WORKSPACE
     url = (f"{github.GITHUB_API_BASE}/repos/{github.SCHEMA_REPO_OWNER}/{github.SCHEMA_REPO_NAME}"
            f"/compare/{default_branch}...{branch}")
     try:
@@ -86,8 +86,8 @@ def branch_differs_from_default(branch: str, default_branch: str, workspace: Opt
             if r.status_code != 200:
                 return None
             files = r.json().get("files", [])
-            if any(_in_workspace(f.get("filename", ""), root, is_default) or
-                   _in_workspace(f.get("previous_filename", ""), root, is_default) for f in files):
+            if any(_in_workspace(f.get("filename", ""), root) or
+                   _in_workspace(f.get("previous_filename", ""), root) for f in files):
                 return True
             if len(files) < 100:
                 return False

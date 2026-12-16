@@ -79,6 +79,12 @@ class DiffTests(unittest.TestCase):
     def test_other_files_do_not_count(self):
         self.assertFalse(self._differs(["README.md", "workspaces.json"]))
 
+    def test_nested_folders_are_not_published_so_they_do_not_count(self):
+        # Neither the sync nor the validator read anything deeper than <workspace>/<file>.json.
+        self.assertFalse(self._differs(["schemas/demo-b/archive/old.json"], "demo-b"))
+        self.assertFalse(self._differs(["schemas/demo-b/archive/old.json"]))  # default too
+        self.assertTrue(self._differs(["schemas/demo-b/archive/old.json", "schemas/demo-b/a.json"], "demo-b"))
+
     def test_only_json_files_count(self):
         # Inside the schema folder, but the sync does not publish them.
         self.assertFalse(self._differs(["schemas/README.md", "schemas/demo-b/notes.txt"]))
