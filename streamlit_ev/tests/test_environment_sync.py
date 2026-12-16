@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
@@ -8,7 +9,7 @@ import requests
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../app")))
 
-from helpers import environment, github, sync_status
+from helpers import environment, github, storage, sync_status
 
 sync_status_evaluate = sync_status.evaluate
 NOW = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
@@ -213,6 +214,51 @@ class FetchTests(unittest.TestCase):
             sync_status.get_sync_status()
             self.assertEqual(get.call_count, calls)  # second call served from the cache
         self.assertEqual(calls, 3)
+
+
+class WriteInvalidatesEnvironmentCacheTests(unittest.TestCase):
+    def setUp(self):
+        environment._cache.clear()
+        self.addCleanup(environment._cache.clear)
+
+    def _fill(self):
+        environment._cache[("feat", "default")] = (time.monotonic(), False)
+
+    def _storage(self):
+        return patch.object(storage, "GITHUB_CONFIGURED", True), \
+            patch.object(storage, "get_current_branch", return_value="feat"), \
+            patch.object(github, "DEFAULT_BRANCH", "main")
+
+    def test_each_write_clears_the_cached_comparison(self):
+        calls = [
+            ("write_schema", lambda: storage.write_schema("a", {}, branch="feat"), (True, "ok")),
+            ("write_multiple_schemas", lambda: storage.write_multiple_schemas({"a": {}}, branch="feat"), (1, [])),
+            ("write_repo_json", lambda: storage.write_repo({}, branch="feat"), (True, "ok")),
+        ]
+        for gh_name, call, result in calls:
+            self._fill()
+            a, b, c = self._storage()
+            with a, b, c, patch.object(github, gh_name, return_value=result):
+                call()
+            self.assertEqual(environment._cache, {}, gh_name)
+
+    def test_a_failing_write_still_clears_it(self):
+        self._fill()
+        a, b, c = self._storage()
+        with a, b, c, patch.object(github, "write_schema", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                storage.write_schema("a", {}, branch="feat")
+        self.assertEqual(environment._cache, {})
+
+    def test_a_blocked_default_branch_write_changes_nothing_and_keeps_the_cache(self):
+        self._fill()
+        with patch.object(storage, "GITHUB_CONFIGURED", True), \
+             patch.object(storage, "get_current_branch", return_value="main"), \
+             patch.object(github, "DEFAULT_BRANCH", "main"), \
+             patch.dict(os.environ, {"ALLOW_SAVE_TO_DEFAULT_BRANCH": ""}):
+            ok_, _msg = storage.write_schema("a", {}, branch="main")
+        self.assertFalse(ok_)
+        self.assertEqual(len(environment._cache), 1)
 
 
 if __name__ == "__main__":

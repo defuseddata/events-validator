@@ -55,6 +55,12 @@ def direct_default_branch_save_blocked() -> bool:
     return _writes_to_blocked_default_branch()
 
 
+def _invalidate_environment_cache():
+    """A write on a branch changes what the environment chip compares: drop its cache."""
+    from helpers.environment import clear_cache as clear_environment_cache
+    clear_environment_cache()
+
+
 def get_storage_info() -> Dict[str, Any]:
     """Get information about the current storage configuration."""
     if GITHUB_CONFIGURED:
@@ -218,7 +224,10 @@ def write_schema(
         branch = branch or get_current_branch()
         if _writes_to_blocked_default_branch(branch):
             return False, DEFAULT_BRANCH_BLOCKED_MESSAGE
-        return gh_write_schema(schema_name, content, branch, commit_message)
+        try:
+            return gh_write_schema(schema_name, content, branch, commit_message)
+        finally:
+            _invalidate_environment_cache()
     else:
         from helpers.gcp import uploadJson
         try:
@@ -252,7 +261,10 @@ def write_multiple_schemas(
         branch = branch or get_current_branch()
         if _writes_to_blocked_default_branch(branch):
             return 0, [DEFAULT_BRANCH_BLOCKED_MESSAGE]
-        return gh_write_multiple(schemas, branch, commit_message)
+        try:
+            return gh_write_multiple(schemas, branch, commit_message)
+        finally:
+            _invalidate_environment_cache()
     else:
         success_count = 0
         errors = []
@@ -302,7 +314,10 @@ def write_repo(
         branch = branch or get_current_branch()
         if _writes_to_blocked_default_branch(branch):
             return False, DEFAULT_BRANCH_BLOCKED_MESSAGE
-        return write_repo_json(content, branch, commit_message)
+        try:
+            return write_repo_json(content, branch, commit_message)
+        finally:
+            _invalidate_environment_cache()
     else:
         from helpers.gcp import writeRepoToJson
         try:
@@ -388,4 +403,5 @@ def clear_cache():
     if GITHUB_CONFIGURED:
         from helpers.github import invalidate_schema_list_cache
         invalidate_schema_list_cache()
+        _invalidate_environment_cache()
     reset_session_caches()

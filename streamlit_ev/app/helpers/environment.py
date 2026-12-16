@@ -51,6 +51,12 @@ CACHE_SECONDS = 30
 COMPARE_PAGES = 3  # 100 files per page; the compare API lists at most 300 files
 
 
+def clear_cache():
+    """Forget the branch comparisons, e.g. after a write: the chip must not keep saying
+    'No changes' for up to CACHE_SECONDS after a schema was saved on the branch."""
+    _cache.clear()
+
+
 def _in_workspace(filename: str, root: str, is_default: bool) -> bool:
     """Is `filename` a schema file of the workspace whose folder is `root`?
     The default workspace owns only the files directly in the root, not the sub-folders."""
