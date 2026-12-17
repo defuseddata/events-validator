@@ -35,13 +35,13 @@ const { validateEvent } = require('../index.js');
 
 const SCHEMA = { method: { type: 'string' } };
 
-function call(reqPath, data) {
+function call(reqPath, data, query) {
   return new Promise((resolve) => {
     const res = {
       status(code) { this.code = code; return this; },
       send(body) { resolve({ code: this.code, body }); },
     };
-    validateEvent({ path: reqPath, body: { data } }, res);
+    validateEvent({ path: reqPath, body: { data }, query }, res);
   });
 }
 
@@ -198,4 +198,47 @@ test('alias: an event name still cannot reach into another workspace', async () 
     assert.equal(r.code, 400);
     assert.equal(loaded.length, 0);
   });
+});
+
+test('dry run: validates against the real schema but writes nothing to BigQuery', async () => {
+  schemas.set('login.json', SCHEMA);
+  const ok = await call('/eventsValidator', { event_name: 'login', method: 'google' }, { dry_run: 'true' });
+  assert.equal(ok.code, 200);
+  assert.equal(ok.body.dry_run, true);
+  assert.equal(ok.body.workspace, 'default');
+  assert.ok(ok.body.wouldLog > 0);
+  const bad = await call('/eventsValidator', { event_name: 'login', method: 123 }, { dry_run: '1' });
+  assert.equal(bad.code, 400);
+  assert.equal(bad.body.status, 'validation_failed');
+  assert.ok(bad.body.wouldLog > 0);
+  assert.equal(bqRows.length, 0, 'a dry run must not log anything');
+});
+
+test('dry run reports the workspace that served the request, also through the alias', async () => {
+  schemas.set('team-a/login.json', SCHEMA);
+  await withAlias('team-a', async () => {
+    const r = await call('/eventsValidator', { event_name: 'login', method: 'google' }, { dry_run: 'true' });
+    assert.equal(r.code, 200);
+    assert.equal(r.body.workspace, 'team-a');
+    assert.deepEqual(loaded, ['team-a/login.json']);
+    assert.equal(bqRows.length, 0);
+  });
+});
+
+test('dry run: a missing schema is reported with the workspace that was searched', async () => {
+  const r = await call('/eventsValidator/team-a', { event_name: 'nope' }, { dry_run: 'true' });
+  assert.equal(r.code, 404);
+  assert.equal(r.body.dry_run, true);
+  assert.equal(r.body.workspace, 'team-a');
+});
+
+test('without dry_run (or with another value) events are logged as usual', async () => {
+  schemas.set('login.json', SCHEMA);
+  for (const query of [undefined, {}, { dry_run: 'false' }, { dry_run: 'yes' }, { dry_run: '' }]) {
+    bqRows.length = 0;
+    const r = await call('/eventsValidator', { event_name: 'login', method: 'google' }, query);
+    assert.equal(r.code, 200, JSON.stringify(query));
+    assert.equal(r.body.dry_run, undefined);
+    assert.ok(bqRows.length > 0, JSON.stringify(query));
+  }
 });

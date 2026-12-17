@@ -73,6 +73,17 @@ function schemaObjectPath(workspace, eventName) {
 }
 
 /**
+ * Dry run (`?dry_run=true`): validate against the real schema and report the result, but write
+ * nothing to BigQuery. Lets a sender (or an upgrade script) check routing and schemas without
+ * adding rows to production data. Only the exact values `true` and `1` switch it on.
+ */
+function isDryRun(req) {
+  const value = req?.query?.dry_run;
+  const v = Array.isArray(value) ? value[0] : value;
+  return typeof v === 'string' && ['true', '1'].includes(v.trim().toLowerCase());
+}
+
+/**
  * Add the workspace to BigQuery rows. The default workspace is left out on
  * purpose: its rows stay identical to the ones written before workspaces, and a
  * NULL workspace is read as "default".
@@ -82,4 +93,4 @@ function tagWorkspace(entries, workspace) {
   return entries.map((entry) => ({ ...entry, workspace }));
 }
 
-module.exports = { DEFAULT_WORKSPACE, getDefaultAlias, getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace };
+module.exports = { DEFAULT_WORKSPACE, getDefaultAlias, getWorkspace, isDryRun, isSafeEventName, schemaObjectPath, tagWorkspace };

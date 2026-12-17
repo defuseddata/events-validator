@@ -7,7 +7,7 @@ const { checkWithSchema } = require('./helpers/validationHelpers.js');
 const { logPassed } = require('./helpers/loggingHelpers.js');
 const { errorLogEntries, validLogEntries, validFieldsEntries } = require('./helpers/loggingHelpers.js');
 const { loadJsonFromGCS, logEventsToBigquery, BQ_DATASET, BQ_TABLE, BUCKET_NAME  } = require('./helpers/cloudHelpers.js');
-const { DEFAULT_WORKSPACE, getDefaultAlias, getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace } = require('./helpers/requestHelpers.js');
+const { DEFAULT_WORKSPACE, getDefaultAlias, getWorkspace, isDryRun, isSafeEventName, schemaObjectPath, tagWorkspace } = require('./helpers/requestHelpers.js');
 
 const eventNameAttrEnv = process.env.EVENT_NAME_ATTRIBUTE;
 const eventNameAttribute = (eventNameAttrEnv ? eventNameAttrEnv.trim() : 'event_name');
@@ -57,6 +57,10 @@ exports.validateEvent = (req, res) => {
     }
     if (target) workspace = target;
   }
+  const dryRun = isDryRun(req);
+  // A dry run reports which workspace served the request and what would have been logged.
+  const dryBody = (body, wouldLog) => ({ status: body.status, ...(body.message && { message: body.message }),
+    dry_run: true, workspace, wouldLog });
   if (!isSafeEventName(eventName)) {
     console.error('Invalid event name:', eventName);
     return res.status(400).send({ status: 'invalid_request', message: 'Invalid event name' });
@@ -66,7 +70,8 @@ exports.validateEvent = (req, res) => {
     .then((masterSchema) => {
       if (!masterSchema) {
         console.error('No valid schema found for', eventName, 'in workspace', workspace);
-        return res.status(404).send({ status: 'schema_not_found', message: `Schema not found for event: ${eventName}` });
+        const notFound = { status: 'schema_not_found', message: `Schema not found for event: ${eventName}` };
+        return res.status(404).send(dryRun ? dryBody(notFound, 0) : notFound);
       }
       try {
         // The log arrays are shared by every request in this instance. Everything from the reset
@@ -79,6 +84,13 @@ exports.validateEvent = (req, res) => {
         const fields = tagWorkspace(validFieldsEntries.slice(), workspace);
         resetLogs();
 
+        if (dryRun) {
+          const failed = errors.length > 0;
+          console.log('Dry run:', failed ? 'validation errors' : 'valid', 'workspace', workspace, '- nothing logged');
+          return res.status(failed ? 400 : 200).send(dryBody(
+            failed ? { status: 'validation_failed', message: 'Validation errors occurred' } : { status: 'event valid' },
+            failed ? errors.length + fields.length : valid.length + fields.length));
+        }
         if (errors.length > 0) {
           console.log('Validation errors found:', errors);
           logEventsToBigquery(errors);

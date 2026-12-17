@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { getDefaultAlias, getWorkspace, isSafeEventName, schemaObjectPath, tagWorkspace } = require('../helpers/requestHelpers.js');
+const { getDefaultAlias, getWorkspace, isDryRun, isSafeEventName, schemaObjectPath, tagWorkspace } = require('../helpers/requestHelpers.js');
 
 test('no workspace segment means the default workspace', () => {
   for (const path of ['/eventsValidator', '/eventsValidator/', '/', '', '/anything']) {
@@ -56,4 +56,11 @@ test('default alias: an invalid value is an error, not a silent fallback', () =>
     assert.equal(r.target, null, v);
     assert.ok(r.error, v);
   }
+});
+
+test('dry run is switched on only by dry_run=true or 1', () => {
+  for (const v of ['true', 'TRUE', ' true ', '1', ['true']]) assert.equal(isDryRun({ query: { dry_run: v } }), true, String(v));
+  for (const v of ['false', '0', '', 'yes', undefined, null, 1, true]) assert.equal(isDryRun({ query: { dry_run: v } }), false, String(v));
+  assert.equal(isDryRun({}), false);
+  assert.equal(isDryRun(undefined), false);
 });
