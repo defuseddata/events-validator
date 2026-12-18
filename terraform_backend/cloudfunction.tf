@@ -29,7 +29,7 @@ resource "google_cloudfunctions2_function" "function" {
   description = "event validator function"
 
   build_config {
-    runtime = "nodejs22"
+    runtime = "nodejs24"
     entry_point = "validateEvent"
 
     source {
