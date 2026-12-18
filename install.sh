@@ -2,8 +2,25 @@
 #
 # Unified Installer Script for Event Validator pipeline
 #
+# For a NEW installation only. It writes both terraform.tfvars files and runs a full
+# `terraform apply`, which on an existing installation would replace your settings and
+# overwrite the live schemas and repo.json with the sample data. An existing installation is
+# therefore refused unless --reinstall is given.
+#
+# Usage: ./install.sh [--reinstall]
+#
 
 set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REINSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --reinstall) REINSTALL=1 ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
+  esac
+done
 
 # Colors
 RED='\033[0;31m'
@@ -12,6 +29,48 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
+
+# --- Existing installation guard ---
+# Signs of an installation: a tfvars file of either project, or a Terraform state with resources.
+EXISTING=""
+for f in terraform_backend/terraform.tfvars terraform_ui/terraform.tfvars; do
+  if [ -f "$SCRIPT_DIR/$f" ]; then EXISTING="$EXISTING $f"; fi
+done
+STATE="$SCRIPT_DIR/terraform_backend/terraform.tfstate"
+if [ -s "$STATE" ] && grep -q '"type"' "$STATE"; then EXISTING="$EXISTING terraform_backend/terraform.tfstate"; fi
+
+if [ -n "$EXISTING" ]; then
+  if [ "$REINSTALL" -ne 1 ]; then
+    echo -e "${RED}This directory already contains an installation (found:${EXISTING}).${NC}"
+    echo "Running the installer again would regenerate terraform.tfvars and run a full 'terraform apply',"
+    echo "which overwrites your live schemas and repo.json with the sample data and replaces your settings."
+    echo ""
+    echo "To upgrade an existing installation use targeted Terraform applies (never a full apply) and"
+    echo "update the schema repository workflows with ./update-workflows.sh."
+    echo "If you really want to start over: ./install.sh --reinstall (your tfvars files are backed up first)."
+    exit 1
+  fi
+  echo -e "${YELLOW}--reinstall: an installation already exists (found:${EXISTING}).${NC}"
+  echo "The installer will regenerate the tfvars files and run a full 'terraform apply'. The sample schemas"
+  echo "and repo.json will be uploaded OVER the live ones, and settings you added by hand are lost"
+  echo "(they stay in the backups made now)."
+  read -r -p "Type 'reinstall' to continue: " CONFIRM_REINSTALL || true
+  if [ "$CONFIRM_REINSTALL" != "reinstall" ]; then
+    echo "Aborted: nothing was changed."
+    exit 1
+  fi
+  # terraform.bak-<time>.tfvars matches the *.tfvars ignore rule (the files hold tokens) and
+  # Terraform does not load it automatically.
+  BACKUP_TS="$(date +%Y%m%d-%H%M%S)"
+  for f in terraform_backend terraform_ui; do
+    if [ -f "$SCRIPT_DIR/$f/terraform.tfvars" ]; then
+      cp -p "$SCRIPT_DIR/$f/terraform.tfvars" "$SCRIPT_DIR/$f/terraform.bak-$BACKUP_TS.tfvars"
+      chmod 600 "$SCRIPT_DIR/$f/terraform.bak-$BACKUP_TS.tfvars"
+      echo "  backup: $f/terraform.bak-$BACKUP_TS.tfvars"
+    fi
+  done
+  echo ""
+fi
 
 clear
 echo -e "${CYAN}"
