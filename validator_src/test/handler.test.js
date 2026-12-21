@@ -120,84 +120,21 @@ test('concurrent requests do not see each other\'s validation errors', async () 
   assert.equal(errorRows.length, 1);
 });
 
-async function withAlias(value, fn) {
+test('the removed DEFAULT_WORKSPACE_TARGET variable has no effect: default always reads the bucket root', async () => {
+  schemas.set('login.json', SCHEMA);
   const before = process.env.DEFAULT_WORKSPACE_TARGET;
-  if (value === undefined) delete process.env.DEFAULT_WORKSPACE_TARGET;
-  else process.env.DEFAULT_WORKSPACE_TARGET = value;
+  process.env.DEFAULT_WORKSPACE_TARGET = 'team-a';
   try {
-    await fn();
+    for (const reqPath of ['/eventsValidator', '/eventsValidator/default']) {
+      loaded.length = 0;
+      const r = await call(reqPath, { event_name: 'login', method: 'google' });
+      assert.equal(r.code, 200, reqPath);
+      assert.deepEqual(loaded, ['login.json'], reqPath);
+    }
   } finally {
     if (before === undefined) delete process.env.DEFAULT_WORKSPACE_TARGET;
     else process.env.DEFAULT_WORKSPACE_TARGET = before;
   }
-}
-
-test('alias: default requests are served from the target workspace and rows are tagged with it', async () => {
-  schemas.set('team-a/login.json', SCHEMA);
-  await withAlias('team-a', async () => {
-    for (const reqPath of ['/eventsValidator', '/eventsValidator/default']) {
-      loaded.length = 0;
-      bqRows.length = 0;
-      const r = await call(reqPath, { event_name: 'login', method: 'google' });
-      assert.equal(r.code, 200, reqPath);
-      assert.deepEqual(loaded, ['team-a/login.json'], reqPath);
-      assert.ok(bqRows.length > 0 && bqRows.every((row) => row.workspace === 'team-a'), reqPath);
-    }
-  });
-});
-
-test('alias: the bucket root is not read while an alias is set', async () => {
-  schemas.set('login.json', SCHEMA);
-  await withAlias('team-a', async () => {
-    const r = await call('/eventsValidator', { event_name: 'login', method: 'google' });
-    assert.equal(r.code, 404);
-    assert.deepEqual(loaded, ['team-a/login.json']);
-  });
-});
-
-test('alias: other workspaces are unaffected', async () => {
-  schemas.set('team-b/login.json', SCHEMA);
-  await withAlias('team-a', async () => {
-    const r = await call('/eventsValidator/team-b', { event_name: 'login', method: 'google' });
-    assert.equal(r.code, 200);
-    assert.deepEqual(loaded, ['team-b/login.json']);
-    assert.ok(bqRows.every((row) => row.workspace === 'team-b'));
-  });
-});
-
-test('alias: no alias (unset or empty) keeps the bucket root', async () => {
-  schemas.set('login.json', SCHEMA);
-  for (const value of [undefined, '']) {
-    loaded.length = 0;
-    await withAlias(value, async () => {
-      const r = await call('/eventsValidator', { event_name: 'login', method: 'google' });
-      assert.equal(r.code, 200);
-      assert.deepEqual(loaded, ['login.json']);
-    });
-  }
-});
-
-test('alias: an invalid value fails loudly and loads nothing', async () => {
-  schemas.set('login.json', SCHEMA);
-  for (const value of ['default', 'Demo B']) {
-    loaded.length = 0;
-    await withAlias(value, async () => {
-      const r = await call('/eventsValidator', { event_name: 'login', method: 'google' });
-      assert.equal(r.code, 500, value);
-      assert.equal(r.body.status, 'misconfigured');
-      assert.equal(loaded.length, 0);
-      assert.equal(bqRows.length, 0);
-    });
-  }
-});
-
-test('alias: an event name still cannot reach into another workspace', async () => {
-  schemas.set('team-a/login.json', SCHEMA);
-  await withAlias('team-a', async () => {
-    const r = await call('/eventsValidator', { event_name: 'team-a/login', method: 'x' });
-    assert.equal(r.code, 400);
-    assert.equal(loaded.length, 0);
-  });
 });
 
 test('dry run: validates against the real schema but writes nothing to BigQuery', async () => {
@@ -212,17 +149,6 @@ test('dry run: validates against the real schema but writes nothing to BigQuery'
   assert.equal(bad.body.status, 'validation_failed');
   assert.ok(bad.body.wouldLog > 0);
   assert.equal(bqRows.length, 0, 'a dry run must not log anything');
-});
-
-test('dry run reports the workspace that served the request, also through the alias', async () => {
-  schemas.set('team-a/login.json', SCHEMA);
-  await withAlias('team-a', async () => {
-    const r = await call('/eventsValidator', { event_name: 'login', method: 'google' }, { dry_run: 'true' });
-    assert.equal(r.code, 200);
-    assert.equal(r.body.workspace, 'team-a');
-    assert.deepEqual(loaded, ['team-a/login.json']);
-    assert.equal(bqRows.length, 0);
-  });
 });
 
 test('dry run: a missing schema is reported with the workspace that was searched', async () => {

@@ -69,7 +69,6 @@ chmod +x "$T/bin/gh"
 reset() {
   rm -f "$T/templates/"* "$T/remote/"* "$T/log" "$T/log.puts" "$T/log.token"
   printf 'sync: new\n' > "$T/templates/sync-to-gcs.yml"
-  printf 'migrate: new\n' > "$T/templates/migrate-default.yml"
   unset STUB_BRANCH_EXISTS STUB_READ_ERROR STUB_PROBE_ERROR STUB_PUT_FAIL_AT STUB_PR_NULL STUB_BASE
 }
 
@@ -137,14 +136,10 @@ run --apply --yes
 check "exit 0" '[ $RC -eq 0 ]'
 check "sha of the old file is sent" '[ "$(bodies PUT contents ".sha")" = "sha-sync-to-gcs.yml" ]'
 
-echo "migrate workflow only with --with-migrate"
-reset; cp "$T/templates/sync-to-gcs.yml" "$T/remote/"
-run --apply --yes
-check "ignored by default" '[ "$(writes)" -eq 0 ] && ! grep -q "migrate-default" "$T/log"'
-reset; cp "$T/templates/sync-to-gcs.yml" "$T/remote/"
-run --apply --yes --with-migrate
-check "added when requested" 'grep -q "BODY PUT repos/o/r/contents/.github/workflows/migrate-default.yml" "$T/log"'
-check "the up to date file is left alone" '! grep -q "BODY PUT .*sync-to-gcs.yml" "$T/log"'
+echo "an option that no longer exists is refused"
+reset; run --with-migrate
+check "unknown option fails with 2" '[ $RC -eq 2 ] && echo "$OUT" | grep -q "Unknown option"'
+check "nothing was called" '[ ! -s "$T/log" ]'
 
 echo "existing branch: refuses and writes nothing"
 reset; STUB_BRANCH_EXISTS=1
@@ -167,9 +162,9 @@ check "fails" '[ $RC -ne 0 ]'
 check "says it cannot read" 'echo "$OUT" | grep -q "Cannot read .github/workflows/sync-to-gcs.yml"'
 check "no writes" '[ "$(writes)" -eq 0 ]'
 
-echo "a write fails halfway: the branch this run created is removed"
-reset; printf 'sync: old\n' > "$T/remote/sync-to-gcs.yml"; printf 'migrate: old\n' > "$T/remote/migrate-default.yml"; STUB_PUT_FAIL_AT=2
-run --apply --yes --with-migrate
+echo "a write fails: the branch this run created is removed"
+reset; printf 'sync: old\n' > "$T/remote/sync-to-gcs.yml"; STUB_PUT_FAIL_AT=1
+run --apply --yes
 check "fails" '[ $RC -ne 0 ]'
 check "explains" 'echo "$OUT" | grep -q "Cannot update"'
 check "deletes exactly the created branch" '[ "$(deletes)" -eq 1 ] && grep -q "DELETE repos/o/r/git/refs/heads/$(bodies POST git/refs ".ref" | sed "s#refs/heads/##")" "$T/log"'

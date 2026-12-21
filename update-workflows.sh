@@ -8,10 +8,9 @@
 # syncs schemas/<workspace>/ folders) are not applied to an existing repository, because upgrades
 # deploy the function with `-target` and never touch the repository files.
 #
-# Usage: ./update-workflows.sh [--apply] [--with-migrate] [--yes]
+# Usage: ./update-workflows.sh [--apply] [--yes]
 #   (no flags)       report what differs and change nothing
 #   --apply          create a branch and open a pull request with the files that differ
-#   --with-migrate   also manage migrate-default.yml (the opt-in "move default into a workspace" workflow)
 #   --yes            do not ask for confirmation before --apply
 #
 # Needs: gh, jq. The repository comes from terraform_backend/terraform.tfvars; the token is
@@ -27,21 +26,18 @@ WORKFLOW_DIR=".github/workflows"
 
 usage() {
   cat <<'USAGE'
-Usage: ./update-workflows.sh [--apply] [--with-migrate] [--yes]
+Usage: ./update-workflows.sh [--apply] [--yes]
   (no flags)       report what differs and change nothing
   --apply          create a branch and open a pull request with the files that differ
-  --with-migrate   also manage migrate-default.yml (the opt-in "move default into a workspace" workflow)
   --yes            do not ask for confirmation before --apply
 USAGE
 }
 
 APPLY=0
-WITH_MIGRATE=0
 ASSUME_YES=0
 for arg in "$@"; do
   case "$arg" in
     --apply) APPLY=1 ;;
-    --with-migrate) WITH_MIGRATE=1 ;;
     --yes) ASSUME_YES=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
@@ -71,7 +67,6 @@ if [ -z "${GH_TOKEN:-}" ]; then
 fi
 
 FILES="sync-to-gcs.yml"
-[ "$WITH_MIGRATE" -eq 1 ] && FILES="$FILES migrate-default.yml"
 for f in $FILES; do
   [ -f "$TEMPLATE_DIR/$f" ] || die "Template $TEMPLATE_DIR/$f not found."
 done

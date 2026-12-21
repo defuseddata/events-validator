@@ -50,23 +50,6 @@ variable "LOG_ACTUAL_VALUES_FLAG" {
   default     = true
 }
 
-variable "default_workspace_target" {
-  description = <<-EOT
-    Optional alias for the default workspace. When set, requests that address `default`
-    (no workspace in the URL, or /default) are served from this workspace, so senders keep
-    their URL after the schemas were moved from the bucket root into schemas/<name>/.
-    Leave empty (default) to keep the bucket-root layout. Keep the value in terraform.tfvars,
-    otherwise the next apply resets it.
-  EOT
-  type        = string
-  default     = ""
-
-  validation {
-    condition     = var.default_workspace_target == "" || (can(regex("^[a-z0-9][a-z0-9_-]{0,62}$", var.default_workspace_target)) && var.default_workspace_target != "default")
-    error_message = "default_workspace_target must be empty or a workspace name: lowercase letters, digits, '-' and '_' (max 63 characters), and not 'default'."
-  }
-}
-
 variable "EVENT_DATA_PATH" {
   description = "Path to event data in request"
   type        = string
