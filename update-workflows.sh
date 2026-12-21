@@ -25,6 +25,16 @@ TEMPLATE_DIR="${EV_TEMPLATE_DIR:-$ROOT/terraform_backend/templates}"
 TFVARS="${EV_TFVARS:-$ROOT/terraform_backend/terraform.tfvars}"
 WORKFLOW_DIR=".github/workflows"
 
+usage() {
+  cat <<'USAGE'
+Usage: ./update-workflows.sh [--apply] [--with-migrate] [--yes]
+  (no flags)       report what differs and change nothing
+  --apply          create a branch and open a pull request with the files that differ
+  --with-migrate   also manage migrate-default.yml (the opt-in "move default into a workspace" workflow)
+  --yes            do not ask for confirmation before --apply
+USAGE
+}
+
 APPLY=0
 WITH_MIGRATE=0
 ASSUME_YES=0
@@ -33,8 +43,8 @@ for arg in "$@"; do
     --apply) APPLY=1 ;;
     --with-migrate) WITH_MIGRATE=1 ;;
     --yes) ASSUME_YES=1 ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
   esac
 done
 

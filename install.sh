@@ -2,23 +2,34 @@
 #
 # Unified Installer Script for Event Validator pipeline
 #
-# For a NEW installation only. It writes both terraform.tfvars files and runs a full
-# `terraform apply`, which on an existing installation would replace your settings and
-# overwrite the live schemas and repo.json with the sample data. An existing installation is
-# therefore refused unless --reinstall is given.
-#
-# Usage: ./install.sh [--reinstall]
+# For a NEW installation only: see --help.
 #
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The installer works with paths relative to the checkout, so run from there whatever the
+# caller's directory is (the guard below and the files written later then refer to the same place).
+cd "$SCRIPT_DIR"
+
+usage() {
+  cat <<'USAGE'
+Usage: ./install.sh [--reinstall]
+
+Installs Event Validator in a NEW project. It writes both terraform.tfvars files and runs a full
+`terraform apply`, which on an existing installation replaces your settings and overwrites the live
+schemas and repo.json with the sample data. An existing installation is therefore refused unless
+--reinstall is given. --reinstall backs up the tfvars files and the Terraform state first; it does
+NOT back up the schemas and repo.json in your bucket.
+USAGE
+}
+
 REINSTALL=0
 for arg in "$@"; do
   case "$arg" in
     --reinstall) REINSTALL=1 ;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "Unknown option: $arg (see --help)" >&2; exit 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
   esac
 done
 
@@ -31,13 +42,19 @@ YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
 # --- Existing installation guard ---
-# Signs of an installation: a tfvars file of either project, or a Terraform state with resources.
+# A state file counts only when it holds managed resources (not just outputs or data sources).
+has_managed_resources() { [ -s "$1" ] && grep -q '"mode": *"managed"' "$1"; }
+# The sample schemas and repo.json are Terraform resources; once they are in the state, a full
+# apply can overwrite what was edited since.
+has_seed_data() { [ -s "$1" ] && grep -q -E '"name": *"(ga4_repo_json|initial_schemas)"' "$1"; }
+
 EXISTING=""
 for f in terraform_backend/terraform.tfvars terraform_ui/terraform.tfvars; do
-  if [ -f "$SCRIPT_DIR/$f" ]; then EXISTING="$EXISTING $f"; fi
+  if [ -f "$f" ]; then EXISTING="$EXISTING $f"; fi
 done
-STATE="$SCRIPT_DIR/terraform_backend/terraform.tfstate"
-if [ -s "$STATE" ] && grep -q '"type"' "$STATE"; then EXISTING="$EXISTING terraform_backend/terraform.tfstate"; fi
+for f in terraform_backend/terraform.tfstate terraform_ui/terraform.tfstate; do
+  if has_managed_resources "$f"; then EXISTING="$EXISTING $f"; fi
+done
 
 if [ -n "$EXISTING" ]; then
   if [ "$REINSTALL" -ne 1 ]; then
@@ -47,26 +64,35 @@ if [ -n "$EXISTING" ]; then
     echo ""
     echo "To upgrade an existing installation use targeted Terraform applies (never a full apply) and"
     echo "update the schema repository workflows with ./update-workflows.sh."
-    echo "If you really want to start over: ./install.sh --reinstall (your tfvars files are backed up first)."
+    echo "If an earlier first install was interrupted and nothing is deployed yet, or you want to start"
+    echo "over: ./install.sh --reinstall (your tfvars files and Terraform state are backed up first)."
     exit 1
   fi
   echo -e "${YELLOW}--reinstall: an installation already exists (found:${EXISTING}).${NC}"
-  echo "The installer will regenerate the tfvars files and run a full 'terraform apply'. The sample schemas"
-  echo "and repo.json will be uploaded OVER the live ones, and settings you added by hand are lost"
-  echo "(they stay in the backups made now)."
+  echo "The installer will regenerate the tfvars files and run a full 'terraform apply'."
+  if has_seed_data terraform_backend/terraform.tfstate; then
+    echo -e "${RED}The sample schemas and repo.json are already deployed: they will be uploaded OVER the live ones.${NC}"
+    echo "Those objects in your bucket are NOT backed up here: copy them first if you need them."
+  else
+    echo "No sample data has been uploaded yet (an interrupted first install?), so no live schemas are overwritten."
+  fi
+  echo "Settings you added to the tfvars files by hand are lost; they stay in the backups made now."
   read -r -p "Type 'reinstall' to continue: " CONFIRM_REINSTALL || true
   if [ "$CONFIRM_REINSTALL" != "reinstall" ]; then
     echo "Aborted: nothing was changed."
     exit 1
   fi
-  # terraform.bak-<time>.tfvars matches the *.tfvars ignore rule (the files hold tokens) and
-  # Terraform does not load it automatically.
+  # terraform.bak-<time>.tfvars / .tfstate match the ignore rules (they hold tokens and secrets) and
+  # Terraform does not load them automatically. Created private from the start (umask), not fixed up after.
   BACKUP_TS="$(date +%Y%m%d-%H%M%S)"
-  for f in terraform_backend terraform_ui; do
-    if [ -f "$SCRIPT_DIR/$f/terraform.tfvars" ]; then
-      cp -p "$SCRIPT_DIR/$f/terraform.tfvars" "$SCRIPT_DIR/$f/terraform.bak-$BACKUP_TS.tfvars"
-      chmod 600 "$SCRIPT_DIR/$f/terraform.bak-$BACKUP_TS.tfvars"
-      echo "  backup: $f/terraform.bak-$BACKUP_TS.tfvars"
+  for pair in terraform_backend/terraform.tfvars:tfvars terraform_ui/terraform.tfvars:tfvars \
+              terraform_backend/terraform.tfstate:tfstate terraform_ui/terraform.tfstate:tfstate; do
+    src="${pair%%:*}"; ext="${pair##*:}"
+    if [ -f "$src" ]; then
+      dst="$(dirname "$src")/terraform.bak-$BACKUP_TS.$ext"
+      (umask 077; cp "$src" "$dst")
+      chmod 600 "$dst"
+      echo "  backup: $dst"
     fi
   done
   echo ""
