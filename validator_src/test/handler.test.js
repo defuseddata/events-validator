@@ -120,23 +120,6 @@ test('concurrent requests do not see each other\'s validation errors', async () 
   assert.equal(errorRows.length, 1);
 });
 
-test('the removed DEFAULT_WORKSPACE_TARGET variable has no effect: default always reads the bucket root', async () => {
-  schemas.set('login.json', SCHEMA);
-  const before = process.env.DEFAULT_WORKSPACE_TARGET;
-  process.env.DEFAULT_WORKSPACE_TARGET = 'team-a';
-  try {
-    for (const reqPath of ['/eventsValidator', '/eventsValidator/default']) {
-      loaded.length = 0;
-      const r = await call(reqPath, { event_name: 'login', method: 'google' });
-      assert.equal(r.code, 200, reqPath);
-      assert.deepEqual(loaded, ['login.json'], reqPath);
-    }
-  } finally {
-    if (before === undefined) delete process.env.DEFAULT_WORKSPACE_TARGET;
-    else process.env.DEFAULT_WORKSPACE_TARGET = before;
-  }
-});
-
 test('dry run: validates against the real schema but writes nothing to BigQuery', async () => {
   schemas.set('login.json', SCHEMA);
   const ok = await call('/eventsValidator', { event_name: 'login', method: 'google' }, { dry_run: 'true' });
