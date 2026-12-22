@@ -1,4 +1,5 @@
 terraform {
+  required_version = ">= 1.7" # `removed` blocks (storage.tf, github_sync.tf)
   required_providers {
     google = {
         source  = "hashicorp/google"

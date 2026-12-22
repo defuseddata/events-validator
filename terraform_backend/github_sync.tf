@@ -1,45 +1,19 @@
-resource "github_repository_file" "schemas" {
-  for_each            = var.schema_repo_name != "" ? fileset("${path.module}/src/GA4 Recommended/schemas", "*.json") : toset([])
-  repository          = var.schema_repo_name
-  branch              = "main"
-  file                = "schemas/${each.key}"
-  content             = file("${path.module}/src/GA4 Recommended/schemas/${each.key}")
-  commit_message      = "Add schema ${each.key} via Terraform"
-  commit_author       = "Terraform"
-  commit_email        = "terraform@example.com"
-  overwrite_on_create = true
-
+# The sample schemas and schemas/repo.json are no longer Terraform resources (see storage.tf):
+# ./seed-samples.sh pushes them once, only into a repository without schemas. destroy = false keeps
+# the files in the repository for installations whose state still lists them.
+removed {
+  from = github_repository_file.schemas
   lifecycle {
-    ignore_changes = [
-      content,
-      commit_message,
-      commit_author,
-      commit_email,
-    ]
+    destroy = false
   }
 }
 
-resource "github_repository_file" "repo_json" {
-  count               = var.schema_repo_name != "" ? 1 : 0
-  repository          = var.schema_repo_name
-  branch              = "main"
-  file                = "schemas/repo.json"
-  content             = file("${path.module}/src/GA4 Recommended/repo.json")
-  commit_message      = "Add repo.json via Terraform"
-  commit_author       = "Terraform"
-  commit_email        = "terraform@example.com"
-  overwrite_on_create = true
-
+removed {
+  from = github_repository_file.repo_json
   lifecycle {
-    ignore_changes = [
-      content,
-      commit_message,
-      commit_author,
-      commit_email,
-    ]
+    destroy = false
   }
 }
-
 
 # --- GitHub Workflow Deployment ---
 resource "github_repository_file" "workflow_file" {

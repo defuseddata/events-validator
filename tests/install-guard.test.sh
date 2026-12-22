@@ -102,7 +102,7 @@ state_seeded "$D/terraform_backend/terraform.tfstate"
 run - --reinstall
 check "without the confirmation word it aborts" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Aborted"'
 check "no backup and no wizard" '! ls "$D"/terraform_backend/terraform.bak-* >/dev/null 2>&1 && ! echo "$OUT" | grep -q "$BANNER"'
-check "with sample data deployed it says the live schemas are overwritten and NOT backed up" 'echo "$OUT" | grep -q "OVER the live ones" && echo "$OUT" | grep -q "NOT backed up"'
+check "it says the schemas are not touched" 'echo "$OUT" | grep -q "Your schemas are not touched"'
 
 echo wrong > "$D/answer"; run "$D/answer" --reinstall
 check "a wrong word aborts too" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Aborted"'
@@ -125,11 +125,6 @@ fresh; printf 'github_token = "SECRET-3"\n' > "$D/terraform_backend/terraform.tf
 echo reinstall > "$D/answer"; run "$D/answer" --reinstall
 BK="$(ls "$D"/terraform_backend/terraform.bak-*.tfvars 2>/dev/null | head -1)"
 check "the backup is 600 although the source is 644" '[ -n "$BK" ] && [ -n "$(find "$BK" -perm 600)" ]'
-
-echo "--reinstall without sample data in the state: says nothing live is overwritten"
-fresh; printf 'project_id = "p"\n' > "$D/terraform_backend/terraform.tfvars"; state_managed "$D/terraform_backend/terraform.tfstate"
-run - --reinstall
-check "reassures instead of warning" 'echo "$OUT" | grep -q "no live schemas are overwritten" && ! echo "$OUT" | grep -q "OVER the live ones"'
 
 echo "options"
 fresh; run - --nonsense

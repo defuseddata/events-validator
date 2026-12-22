@@ -27,18 +27,20 @@ resource "google_storage_bucket_object" "eventvalidatorfunction_object" {
 
 # 3. Initial Data (GA4 Recommended)
 
-# Batch upload all 36 recommended schemas
-resource "google_storage_bucket_object" "initial_schemas" {
-  for_each = fileset("${path.module}/src/GA4 Recommended/schemas/", "*.json")
-
-  name   = each.value
-  source = "${path.module}/src/GA4 Recommended/schemas/${each.value}"
-  bucket = google_storage_bucket.eventvalidator_schemas_bucket.name
+# The sample GA4 schemas and repo.json are no longer Terraform resources: a full apply (or a lost
+# state) must never overwrite schemas people have edited. ./seed-samples.sh uploads them once, into
+# an installation that has no schemas yet. These blocks only make an existing state forget the old
+# resources; destroy = false keeps the objects in the bucket.
+removed {
+  from = google_storage_bucket_object.initial_schemas
+  lifecycle {
+    destroy = false
+  }
 }
 
-# Upload the master repository file
-resource "google_storage_bucket_object" "ga4_repo_json" {
-  name   = "repo.json"
-  bucket = google_storage_bucket.eventvalidator_schemas_bucket.name
-  source = "${path.module}/src/GA4 Recommended/repo.json"
+removed {
+  from = google_storage_bucket_object.ga4_repo_json
+  lifecycle {
+    destroy = false
+  }
 }

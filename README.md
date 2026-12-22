@@ -335,7 +335,17 @@ cp terraform.tfvars.example terraform.tfvars
    terraform init
    terraform apply
    ```
-*(Note: The deployment includes a 60s delay to allow Google's API Gateway to propagate. Initial GA4 schemas will be pushed to your GitHub repository automatically.)*
+*(Note: The deployment includes a 60s delay to allow Google's API Gateway to propagate. Terraform 1.7 or newer is required.)*
+
+**Sample schemas (optional).** Terraform does not load the sample GA4 schemas: the wizard (`install.sh`) does, and in a manual deployment you do it yourself with `./seed-samples.sh` (needs bash: Git Bash or WSL on Windows). It loads them only into a repository or bucket that has no schemas yet and never overwrites anything:
+```bash
+# GitOps: BEFORE `terraform apply` (branch protection does not exist yet), into the empty repository
+./seed-samples.sh repo <owner>/<repository>
+# ... then, after `terraform apply`, run the "Sync Schemas to GCS" workflow once with "Force sync all files" ticked
+
+# Without GitOps: AFTER `terraform apply`, into the schemas bucket
+./seed-samples.sh bucket "$(cd terraform_backend && terraform output -raw schemas_bucket)"
+```
 
 **Save the outputs** - you'll need them for the UI deployment:
 ```bash
@@ -407,7 +417,7 @@ The `streamlit_ev/` application provides a "Parameter Repository" approach to sc
 ### Keyless Setup
 If you deployed using the steps above:
 - **Backend** (`terraform_backend`) has:
-  1.  Created the schema bucket and pre-loaded 35 GA4 schemas and `repo.json`.
+  1.  Created the schema bucket. On a first install, the 35 sample GA4 schemas and `repo.json` are loaded, but only into a repository or bucket that has no schemas yet (existing schemas are never overwritten).
   2.  Created the BigQuery dataset and table for validation logs.
 - **UI** (`terraform_ui`) has:
   1.  Created a dedicated `streamlit-worker` Service Account.

@@ -17,10 +17,10 @@ usage() {
 Usage: ./install.sh [--reinstall]
 
 Installs Event Validator in a NEW project. It writes both terraform.tfvars files and runs a full
-`terraform apply`, which on an existing installation replaces your settings and overwrites the live
-schemas and repo.json with the sample data. An existing installation is therefore refused unless
---reinstall is given. --reinstall backs up the tfvars files and the Terraform state first; it does
-NOT back up the schemas and repo.json in your bucket.
+`terraform apply`, which on an existing installation replaces your settings. An existing
+installation is therefore refused unless --reinstall is given. --reinstall backs up the tfvars
+files and the Terraform state first. Your schemas are never overwritten: the sample schemas are
+loaded only into a repository or bucket that has no schemas at all.
 USAGE
 }
 
@@ -44,10 +44,6 @@ NC='\033[0m' # No Color
 # --- Existing installation guard ---
 # A state file counts only when it holds managed resources (not just outputs or data sources).
 has_managed_resources() { [ -s "$1" ] && grep -q '"mode": *"managed"' "$1"; }
-# The sample schemas and repo.json are Terraform resources; once they are in the state, a full
-# apply can overwrite what was edited since.
-has_seed_data() { [ -s "$1" ] && grep -q -E '"name": *"(ga4_repo_json|initial_schemas)"' "$1"; }
-
 EXISTING=""
 for f in terraform_backend/terraform.tfvars terraform_ui/terraform.tfvars; do
   if [ -f "$f" ]; then EXISTING="$EXISTING $f"; fi
@@ -60,7 +56,7 @@ if [ -n "$EXISTING" ]; then
   if [ "$REINSTALL" -ne 1 ]; then
     echo -e "${RED}This directory already contains an installation (found:${EXISTING}).${NC}"
     echo "Running the installer again would regenerate terraform.tfvars and run a full 'terraform apply',"
-    echo "which overwrites your live schemas and repo.json with the sample data and replaces your settings."
+    echo "which replaces your settings (your schemas are not touched)."
     echo ""
     echo "To upgrade an existing installation use targeted Terraform applies (never a full apply) and"
     echo "update the schema repository workflows with ./update-workflows.sh."
@@ -70,12 +66,7 @@ if [ -n "$EXISTING" ]; then
   fi
   echo -e "${YELLOW}--reinstall: an installation already exists (found:${EXISTING}).${NC}"
   echo "The installer will regenerate the tfvars files and run a full 'terraform apply'."
-  if has_seed_data terraform_backend/terraform.tfstate; then
-    echo -e "${RED}The sample schemas and repo.json are already deployed: they will be uploaded OVER the live ones.${NC}"
-    echo "Those objects in your bucket are NOT backed up here: copy them first if you need them."
-  else
-    echo "No sample data has been uploaded yet (an interrupted first install?), so no live schemas are overwritten."
-  fi
+  echo "Your schemas are not touched: the sample schemas are added only to a repository or bucket that has none."
   echo "Settings you added to the tfvars files by hand are lost; they stay in the backups made now."
   read -r -p "Type 'reinstall' to continue: " CONFIRM_REINSTALL || true
   if [ "$CONFIRM_REINSTALL" != "reinstall" ]; then
@@ -118,7 +109,7 @@ HAS_ERROR=0
 
 echo "Checking required tools:"
 TOOLS="gcloud terraform jq"
-if [[ ! "$ENABLE_GITOPS" =~ ^[Nn] ]]; then TOOLS="gh gcloud terraform jq"; fi
+if [[ ! "$ENABLE_GITOPS" =~ ^[Nn] ]]; then TOOLS="gh git gcloud terraform jq"; fi
 
 for cmd in $TOOLS; do
   if ! command -v $cmd &> /dev/null; then
@@ -131,6 +122,19 @@ done
 
 if [ $HAS_ERROR -eq 1 ]; then
     echo -e "\n${RED}Please install the missing tools and try again.${NC}"
+    exit 1
+fi
+
+# The Terraform configuration uses `removed` blocks, which need Terraform 1.7 or newer.
+# When the version cannot be read the check fails closed: a later apply would stop on a syntax error
+# only after the tfvars were rewritten and the sample schemas pushed.
+TF_VERSION="$(terraform version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)"
+TF_MAJOR="${TF_VERSION%%.*}"; TF_REST="${TF_VERSION#*.}"; TF_MINOR="${TF_REST%%.*}"
+case "$TF_MAJOR$TF_MINOR" in
+    ''|*[!0-9]*) echo -e "${RED}Cannot determine the Terraform version: version 1.7 or newer is required.${NC}"; exit 1 ;;
+esac
+if [ "$TF_MAJOR" -lt 1 ] || { [ "$TF_MAJOR" -eq 1 ] && [ "$TF_MINOR" -lt 7 ]; }; then
+    echo -e "${RED}Terraform $TF_VERSION is too old: version 1.7 or newer is required.${NC}"
     exit 1
 fi
 
@@ -612,6 +616,30 @@ EOF
 
 echo -e "${GREEN}✓ Backend variables configured.${NC}"
 
+# --- Sample schemas (repository) ---
+# Pushed before Terraform runs, while the branch is not protected yet. Only into a repository that
+# has no schemas at all: the repository is the source of truth and is never overwritten.
+SEEDED_REPO=0
+REPO_HAD_SCHEMAS=0
+if [ -n "$GITHUB_TOKEN" ] && [ -n "$SCHEMA_REPO_OWNER" ] && [ -n "$SCHEMA_REPO_NAME" ] \
+   && gh repo view "$SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME" &> /dev/null; then
+    echo ""
+    echo -e "${BLUE}--- Sample schemas ---${NC}"
+    set +e
+    ./seed-samples.sh repo "$SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME"
+    SEED_RC=$?
+    set -e
+    case "$SEED_RC" in
+        0) SEEDED_REPO=1 ;;
+        3) REPO_HAD_SCHEMAS=1 ;;
+        *) echo -e "${RED}Could not add the sample schemas to the repository. Fix the problem above and run ./seed-samples.sh repo $SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME later; the installation continues without them.${NC}" ;;
+    esac
+elif [ -n "$GITHUB_TOKEN" ] && [ -n "$SCHEMA_REPO_NAME" ]; then
+    echo ""
+    echo -e "${YELLOW}The repository $SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME does not exist yet, so the sample schemas are not added.${NC}"
+    echo "Once it exists: ./seed-samples.sh repo $SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME"
+fi
+
 # --- Step 3: Backend Deployment ---
 echo ""
 echo -e "${BLUE}--- Step 3: Deploying Backend ---${NC}"
@@ -632,6 +660,30 @@ if [[ ! "$CONFIRM_BACKEND" =~ ^[Nn] ]]; then
    API_URL=$(terraform output -raw api_gateway_url 2>/dev/null || echo "")
    API_KEY=$(terraform output -raw api_key 2>/dev/null || echo "")
    cd ..
+
+   # Sample schemas reach the bucket now: GitOps via the sync workflow, GCS-only by a direct copy.
+   if [ -n "$GITHUB_TOKEN" ] && [ -n "$SCHEMA_REPO_NAME" ]; then
+       # An existing repository on a first install has an empty bucket to fill. On --reinstall the bucket
+       # was filled by earlier syncs: do not re-upload everything over it.
+       if [ "$SEEDED_REPO" -eq 1 ] || { [ "$REPO_HAD_SCHEMAS" -eq 1 ] && [ "$REINSTALL" -ne 1 ]; }; then
+           echo "Starting the schema sync workflow (all files) so the bucket matches the repository..."
+           if gh workflow run sync-to-gcs.yml -R "$SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME" -f force_sync=true >/dev/null 2>&1; then
+               echo -e "${GREEN}✓ Sync started; the schemas reach the validator in about a minute (Actions tab of the repository).${NC}"
+           else
+               echo -e "${YELLOW}Could not start the sync. Run the 'Sync Schemas to GCS' workflow by hand with 'Force sync all files' ticked.${NC}"
+           fi
+       fi
+   elif [ -n "$SCHEMAS_BUCKET" ]; then
+       echo ""
+       echo -e "${BLUE}--- Sample schemas ---${NC}"
+       set +e
+       ./seed-samples.sh bucket "$SCHEMAS_BUCKET"
+       SEED_RC=$?
+       set -e
+       if [ "$SEED_RC" -ne 0 ] && [ "$SEED_RC" -ne 3 ]; then
+           echo -e "${RED}Could not add the sample schemas. The message above says how to retry (./seed-samples.sh bucket $SCHEMAS_BUCKET); the installation continues.${NC}"
+       fi
+   fi
 else
    echo -e "${YELLOW}Skipping Backend deployment.${NC}"
    echo "Attempting to fetch existing Terraform backend outputs..."
