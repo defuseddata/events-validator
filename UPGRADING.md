@@ -55,6 +55,9 @@ them to reach the validator. The check does not fail and the sync of the other f
 
 `repo.json` is the parameter registry, not a schema. The UI no longer saves a schema named `repo`
 (it would have overwritten the registry), and the validator answers `400 Invalid event name` for an
-event called `repo` instead of reading the registry as its schema. The UI also refuses names the
-validator cannot use (`/`, `\`, control characters, a leading `.`, spaces at either end, more
-than 200 characters) and drops spaces typed at either end of a new name.
+event called `repo` instead of reading the registry as its schema. The UI also refuses new names the
+validator cannot use (`/`, `\`, control characters, a leading `.`, more than 200 characters), and
+names with spaces at either end: the validator accepts those (`"purchase "` looks up
+`purchase .json`), but they are almost always a typing mistake, so spaces typed at either end of a
+new name are dropped. Schemas that already exist under such a name can still be edited and synced;
+fix the senders and rename them when convenient.

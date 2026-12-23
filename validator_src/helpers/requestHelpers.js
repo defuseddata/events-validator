@@ -39,8 +39,9 @@ function getWorkspace(req) {
 /**
  * The event name becomes part of a storage object name, so it must not be able
  * to point into another workspace's folder ("other-ws/purchase") or climb up.
- * "repo" is reserved: repo.json is the parameter registry, not a schema. The UI applies the same
- * rule when a schema is created (streamlit_ev/app/helpers/event_names.py).
+ * "repo" is reserved: repo.json is the parameter registry, not a schema. The UI refuses these names
+ * too when a schema is created, and is stricter there (streamlit_ev/app/helpers/event_names.py:
+ * spaces at either end, a registry renamed with REPO_JSON_FILE).
  */
 const RESERVED_EVENT_NAMES = new Set(['repo']);
 
