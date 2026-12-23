@@ -17,8 +17,13 @@ function getWorkspace(req) {
   const segments = path.split('/').filter(Boolean);
   const routeIdx = segments.indexOf(ROUTE_SEGMENT);
 
-  // A path without the route segment (e.g. calling the function directly) is the default workspace.
-  if (routeIdx === -1) return { workspace: DEFAULT_WORKSPACE, error: null };
+  // API Gateway forwards /eventsValidator with a constant address, so the function sees "/": the
+  // default workspace. Any other path without the route segment is not a route of this API; it is
+  // refused instead of being served silently by the default workspace.
+  if (routeIdx === -1) {
+    if (segments.length === 0) return { workspace: DEFAULT_WORKSPACE, error: null };
+    return { workspace: null, error: 'Unknown path: use /eventsValidator or /eventsValidator/<workspace>' };
+  }
 
   const rest = segments.slice(routeIdx + 1);
   if (rest.length === 0) return { workspace: DEFAULT_WORKSPACE, error: null };

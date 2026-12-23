@@ -3,10 +3,18 @@ const assert = require('node:assert/strict');
 const { getWorkspace, isDryRun, isSafeEventName, schemaObjectPath, tagWorkspace } = require('../helpers/requestHelpers.js');
 
 test('no workspace segment means the default workspace', () => {
-  for (const path of ['/eventsValidator', '/eventsValidator/', '/', '', '/anything']) {
+  for (const path of ['/eventsValidator', '/eventsValidator/', '/', '', '//']) {
     assert.deepEqual(getWorkspace({ path }), { workspace: 'default', error: null }, path);
   }
   assert.equal(getWorkspace({}).workspace, 'default');
+});
+
+test('a path that is not a route of the API is refused, not served by default', () => {
+  for (const path of ['/anything', '/demo-a', '/eventsvalidator/team-a', '/events/team-a']) {
+    const r = getWorkspace({ path });
+    assert.equal(r.workspace, null, path);
+    assert.match(r.error, /Unknown path/, path);
+  }
 });
 
 test('workspace is the segment after eventsValidator', () => {
