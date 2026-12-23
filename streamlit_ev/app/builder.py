@@ -21,7 +21,7 @@ from helpers.storage import (
     list_schemas,
 )
 from helpers.components import render_branch_selector
-from helpers.event_names import event_name_problem
+from helpers.event_names import event_name_problem, unwritable_schema_file
 
 def values_match(v1, v2, p_type):
     """Numeric-aware equality: '1' and '1.0' match for number fields."""
@@ -769,22 +769,36 @@ def render_builder():
         existing_schema_files = set()
         schema_list_error = str(e)
         st.error(f"Cannot verify existing schemas, saving is disabled: {schema_list_error}")
-    current_name = st.session_state.event_name.strip()
-    if current_name and current_name != st.session_state.get("loaded_schema_name"):
+    # A loaded schema can carry any value as its name (a number in a hand-written file): treat it
+    # as text, so the checks below show a message instead of crashing on .strip().
+    if not isinstance(st.session_state.event_name, str):
+        st.session_state.event_name = "" if st.session_state.event_name is None else str(st.session_state.event_name)
+    # Typed names are already trimmed when entered; a loaded name is compared exactly as it is
+    # stored, so an existing "purchase " is still recognised as the schema being edited.
+    current_name = st.session_state.event_name
+    loaded_name = st.session_state.get("loaded_schema_name")
+    if loaded_name is not None and not isinstance(loaded_name, str):
+        loaded_name = str(loaded_name)
+        st.session_state.loaded_schema_name = loaded_name
+    if current_name and current_name != loaded_name:
         st.session_state.pop("loaded_schema_name", None)
-    is_editing_loaded_schema = (
-        st.session_state.event_name.strip()
-        and st.session_state.event_name.strip() == st.session_state.get("loaded_schema_name")
-    )
+    is_editing_loaded_schema = bool(current_name) and current_name == loaded_name
     event_name_conflict = bool(
-        st.session_state.event_name
-        and f"{st.session_state.event_name.strip()}.json" in existing_schema_files
+        current_name
+        and f"{current_name}.json" in existing_schema_files
         and not is_editing_loaded_schema
     )
     st.session_state.event_name_conflict = event_name_conflict
-    # The same rule as the validator, plus reserved names (e.g. "repo" would overwrite repo.json,
-    # which the conflict check above cannot see because the schema list leaves it out).
-    event_name_error = event_name_problem(st.session_state.event_name) if st.session_state.event_name else None
+    # New names follow the full rule (what the validator refuses, plus reserved names: "repo" would
+    # overwrite repo.json, which the conflict check above cannot see because the schema list leaves
+    # it out). An existing schema being edited is only kept off reserved names and slashes, so one
+    # with an odd old name ("purchase ") can still be fixed and saved.
+    if not current_name:
+        event_name_error = None
+    elif is_editing_loaded_schema:
+        event_name_error = unwritable_schema_file(current_name)
+    else:
+        event_name_error = event_name_problem(current_name)
     if event_name_error:
         st.error(event_name_error)
     if event_name_conflict:
@@ -902,10 +916,10 @@ def render_builder():
                     st.session_state.upload_status = False
                     st.session_state.upload_error = f"Cannot verify existing schemas, nothing was saved: {e}"
                     return
-                if f"{event_name.strip()}.json" in fresh_existing:
+                if f"{event_name}.json" in fresh_existing:
                     st.session_state.upload_status = False
                     st.session_state.upload_error = (
-                        f"A schema named '{event_name.strip()}' already exists (it was added after this page "
+                        f"A schema named '{event_name}' already exists (it was added after this page "
                         "loaded). Nothing was saved; pick a different name."
                     )
                     return
@@ -914,7 +928,7 @@ def render_builder():
 
             if success:
                 st.session_state.upload_status = True
-                st.session_state.loaded_schema_name = event_name.strip()
+                st.session_state.loaded_schema_name = event_name
                 # Update repo with schema usage
                 update_repo_with_schema_usage(event_name, data)
                 # Clear cache to refresh explorer
@@ -935,7 +949,7 @@ def render_builder():
                     "Create a branch (Create Branch above), save there and open a pull request."
                 )
             st.button("Save to GCS" if not is_github_mode() else "Save to GitHub", disabled=True, key="send_gcp_btn")
-        elif st.session_state.event_name.strip():
+        elif st.session_state.event_name:
             # Determine button label based on storage mode
             if is_github_mode():
                 current_branch = get_current_branch()

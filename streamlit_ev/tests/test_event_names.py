@@ -42,6 +42,19 @@ class TestEventNameRule(unittest.TestCase):
 
 
 class TestStorageRefusesReservedNames(unittest.TestCase):
+    def test_writing_many_schemas_in_github_mode_is_guarded_too(self):
+        puts = MagicMock()
+        with patch.object(storage, "GITHUB_CONFIGURED", True), \
+             patch.object(github, "SCHEMA_REPO_OWNER", "o"), patch.object(github, "SCHEMA_REPO_NAME", "r"), \
+             patch.object(github, "GITHUB_TOKEN", "t"), patch.object(github, "DEFAULT_BRANCH", "main"), \
+             patch.object(github, "get_file_sha", return_value=None), \
+             patch.object(github.requests, "put", puts):
+            count, errors = storage.write_multiple_schemas(
+                {"repo.json": {"x": 1}, "team-a/x.json": {"x": 1}}, branch="feature")
+        self.assertEqual(count, 0)
+        self.assertEqual(len(errors), 2)
+        puts.assert_not_called()
+
     def test_write_schema_never_reaches_github_or_gcs(self):
         with patch.object(storage, "GITHUB_CONFIGURED", True), \
              patch.object(github, "write_schema") as gh_write:
@@ -56,13 +69,15 @@ class TestStorageRefusesReservedNames(unittest.TestCase):
         upload.assert_not_called()
 
 
-def builder_script(event_name):
+def builder_script(event_name, loaded=None):
+    loaded_line = f"st.session_state.setdefault('loaded_schema_name', {loaded!r})" if loaded is not None else ""
     return f"""
 import sys
 sys.path.insert(0, {APP_DIR!r})
 import streamlit as st
 st.session_state.setdefault("schema_branch", "test")
 st.session_state.setdefault("event_name", {event_name!r})
+{loaded_line}
 import builder
 builder.render_builder()
 """
@@ -71,6 +86,7 @@ builder.render_builder()
 class TestBuilderRefusesBadNames(unittest.TestCase):
     def setUp(self):
         github.invalidate_schema_list_cache()
+        self.listing = []
         self.puts = MagicMock(return_value=MagicMock(status_code=201, raise_for_status=MagicMock()))
         for p in (
             patch.object(storage, "GITHUB_CONFIGURED", True),
@@ -80,14 +96,32 @@ class TestBuilderRefusesBadNames(unittest.TestCase):
             patch.object(github, "GITHUB_TOKEN", "t"),
             patch.object(github, "get_file_sha", return_value=None),
             patch.object(github.requests, "put", self.puts),
-            patch.object(github.requests, "get", make_get(200, 200, [], [])),
+            patch.object(github.requests, "get", make_get(200, 200, [], self.listing)),
             patch.dict(os.environ, {"ALLOW_SAVE_TO_DEFAULT_BRANCH": ""}),
         ):
             p.start()
             self.addCleanup(p.stop)
 
-    def run_builder(self, event_name):
-        return AppTest.from_string(builder_script(event_name), default_timeout=30).run()
+    def run_builder(self, event_name, loaded=None):
+        return AppTest.from_string(builder_script(event_name, loaded), default_timeout=30).run()
+
+    def test_an_existing_schema_with_an_old_odd_name_can_still_be_edited(self):
+        self.listing.append("purchase .json")
+        at = self.run_builder("purchase ", loaded="purchase ")
+        self.assertEqual([e.value for e in at.error], [])
+        self.assertFalse(at.button(key="send_gcp_btn").disabled)
+        at.button(key="send_gcp_btn").click().run()
+        self.assertEqual(self.puts.call_count, 1)
+        self.assertTrue(self.puts.call_args[0][0].endswith("/contents/schemas/purchase .json"))
+
+    def test_a_loaded_schema_named_repo_is_still_refused(self):
+        at = self.run_builder("repo", loaded="repo")
+        self.assertTrue(at.button(key="send_gcp_btn").disabled)
+
+    def test_a_numeric_name_from_a_loaded_schema_does_not_crash(self):
+        at = self.run_builder(123, loaded=123)
+        self.assertEqual([e.value for e in at.exception], [])
+        self.assertEqual(at.session_state.event_name, "123")
 
     def test_repo_is_refused_and_save_is_disabled(self):
         at = self.run_builder("repo")

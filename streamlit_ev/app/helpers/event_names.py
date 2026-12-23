@@ -1,9 +1,13 @@
 """
 Rules for event names, which are also schema file names (`<event_name>.json`).
 
-The validator applies the same rule before it reads a schema (isSafeEventName in
-validator_src/helpers/requestHelpers.js): a name it would refuse gives a schema that can
-never be used. On top of that some names are reserved because their file is not a schema.
+The validator refuses names with '/', '\\', control characters, a leading '.', more than 200
+characters, and the name `repo` before it reads a schema (isSafeEventName in
+validator_src/helpers/requestHelpers.js): a schema with such a name could never be used. The UI
+is stricter for NEW names: it also refuses spaces at either end (the validator would accept
+"purchase " but no sender means it) and the GCS registry name set by REPO_JSON_FILE.
+Schemas that already exist under an odd name can still be edited and synced (see
+unwritable_schema_file).
 """
 
 import os
@@ -16,11 +20,16 @@ MAX_EVENT_NAME_LENGTH = 200
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f]")
 
 
+def _stem(file_name: str) -> str:
+    """`purchase.json` -> `purchase`; a name without the extension is returned as is."""
+    return file_name[:-5] if file_name.endswith(".json") else file_name
+
+
 def reserved_event_names() -> set:
-    """Names whose file is not a schema: the parameter registry (`repo.json` unless renamed)."""
-    repo_file = os.getenv("REPO_JSON_FILE") or "repo.json"
-    stem = repo_file[:-5] if repo_file.endswith(".json") else repo_file
-    return {"repo", stem}
+    """Names whose file is not a schema: the parameter registry. `repo` always (the validator
+    reserves it too); in GCS mode the registry can be renamed with REPO_JSON_FILE, so that name
+    is reserved as well (same fallback as helpers/gcp.py: unset or empty means repo.json)."""
+    return {"repo", _stem(os.getenv("REPO_JSON_FILE") or "repo.json")}
 
 
 def event_name_problem(name) -> Optional[str]:
@@ -52,7 +61,7 @@ def unwritable_schema_file(schema_name) -> Optional[str]:
     """
     if not isinstance(schema_name, str) or not schema_name:
         return "Invalid schema name."
-    name = schema_name[:-5] if schema_name.endswith(".json") else schema_name
+    name = _stem(schema_name)
     if "/" in name or "\\" in name:
         return f"Refused to save '{schema_name}': a schema name cannot contain `/` or `\\`."
     if name in reserved_event_names():

@@ -383,6 +383,13 @@ def write_schema(
     if not GITHUB_TOKEN:
         return False, "GitHub token required for write operations"
 
+    # Every schema write in GitHub mode ends here (single saves and write_multiple_schemas alike):
+    # never write over the parameter registry or outside the workspace folder.
+    from helpers.event_names import unwritable_schema_file
+    problem = unwritable_schema_file(schema_name)
+    if problem:
+        return False, problem
+
     # Ensure .json extension
     if not schema_name.endswith(".json"):
         schema_name = f"{schema_name}.json"
