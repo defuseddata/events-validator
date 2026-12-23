@@ -39,7 +39,9 @@ case "$MODE" in
     # other failure (permissions, network) is an error: guessing "empty" could push the samples
     # over schemas this script could not see.
     if COUNT="$(gh api "repos/$TARGET/git/trees/HEAD?recursive=1" \
-      --jq '[.tree[] | select(.type=="blob") | .path | select(test("^schemas/([^/]+/)?[^/]+[.]json$"))] | length' 2>"$TMP/err")"; then
+      --jq 'if .truncated then "truncated" else [.tree[] | select(.type=="blob") | .path | select(test("^schemas/([^/]+/)?[^/]+[.]json$"))] | length end' 2>"$TMP/err")"; then
+      # A very large repository comes back with a truncated tree that may hide schemas: do not guess.
+      [ "$COUNT" != "truncated" ] || die "The file list of $TARGET is too large to check for existing schemas. Nothing was pushed; load the samples by hand if the repository really has none."
       case "$COUNT" in ''|*[!0-9]*) die "Unexpected answer while counting schemas in $TARGET." ;; esac
     elif grep -q -i -E "HTTP 409|repository is empty" "$TMP/err"; then
       COUNT=0

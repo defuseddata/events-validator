@@ -103,6 +103,10 @@ check "a lone workspace repo.json: exits 3" '[ $RC -eq 3 ]'
 fresh; tree README.md .github/workflows/sync-to-gcs.yml schemas/team-a/deep/x.json schemas/notes.txt .gitkeep > "$CASE/tree.json"; run repo owner/name
 check "files outside the schema layout do not count: samples are pushed" '[ $RC -eq 0 ] && pushed'
 
+echo "repo: a truncated file list is not read as 'no schemas'"
+fresh; echo '{"truncated":true,"tree":[]}' > "$CASE/tree.json"; run repo owner/name
+check "fails with 1 and pushes nothing" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "too large" && nothing_pushed'
+
 echo "repo: a repository without any commit (HTTP 409) has no schemas"
 fresh; STUB_API=empty run repo owner/name
 check "gets the samples" '[ $RC -eq 0 ] && pushed'
