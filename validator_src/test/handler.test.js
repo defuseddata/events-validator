@@ -141,6 +141,30 @@ test('dry run: a missing schema is reported with the workspace that was searched
   assert.equal(r.body.workspace, 'team-a');
 });
 
+test('dry run: request errors have the dry-run shape too', async () => {
+  const shape = (r) => Object.keys(r.body).sort().join(',');
+  const badWs = await call('/eventsValidator/Bad_WS', { event_name: 'login' }, { dry_run: 'true' });
+  assert.equal(badWs.code, 400);
+  assert.equal(badWs.body.status, 'invalid_request');
+  assert.equal(badWs.body.dry_run, true);
+  assert.equal(badWs.body.workspace, null, 'no valid workspace was named');
+  assert.equal(badWs.body.wouldLog, 0);
+  const badName = await call('/eventsValidator/team-a', { event_name: '../x' }, { dry_run: 'true' });
+  assert.equal(badName.code, 400);
+  assert.equal(badName.body.workspace, 'team-a');
+  const noName = await call('/eventsValidator', { other: 1 }, { dry_run: '1' });
+  assert.equal(noName.code, 400);
+  assert.equal(noName.body.workspace, 'default');
+  for (const r of [badWs, badName, noName]) assert.equal(shape(r), 'dry_run,message,status,workspace,wouldLog');
+  assert.equal(loaded.length, 0, 'no schema is loaded for a rejected request');
+});
+
+test('without dry_run, request errors keep the plain shape', async () => {
+  const r = await call('/eventsValidator/Bad_WS', { event_name: 'login' });
+  assert.equal(r.code, 400);
+  assert.deepEqual(Object.keys(r.body).sort(), ['message', 'status']);
+});
+
 test('without dry_run (or with another value) events are logged as usual', async () => {
   schemas.set('login.json', SCHEMA);
   for (const query of [undefined, {}, { dry_run: 'false' }, { dry_run: 'yes' }, { dry_run: '' }]) {

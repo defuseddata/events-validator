@@ -22,48 +22,50 @@ exports.validateEvent = (req, res) => {
   const body = req?.body || {};
   const eventData = getByPath(body, eventDataPath);
 
+  // Every answer to a dry run has the same shape, errors included: status, message (if any),
+  // dry_run, the workspace that served it (null when the path names no valid workspace) and how
+  // many rows would have been logged. A script that checks an installation parses one format.
+  const dryRun = isDryRun(req);
+  const { workspace, error: workspaceError } = getWorkspace(req);
+  const reply = (code, payload, wouldLog = 0) => res.status(code).send(dryRun
+    ? { status: payload.status, ...(payload.message && { message: payload.message }), dry_run: true, workspace, wouldLog }
+    : payload);
+
   if (!BUCKET_NAME || !BQ_DATASET || !BQ_TABLE) {
     console.error('Missing GCP configuration:\n', 'Bucket:', BUCKET_NAME, 'Dataset:', BQ_DATASET, 'Table:', BQ_TABLE);
-    return res.status(400).send({ status: 'config_error', message: 'Function configuration is incomplete' });
+    return reply(400, { status: 'config_error', message: 'Function configuration is incomplete' });
   }
   if (!req.body) {
     console.error('Invalid request body. No body present.');
-    return res.status(400).send({ status: 'invalid_request', message: 'No request body present' });
+    return reply(400, { status: 'invalid_request', message: 'No request body present' });
   }
   if (!eventData || typeof eventData !== 'object') {
     console.error('Invalid request body. No event data present. Data expected at:', eventDataPath || '(root)');
     console.log('received:');
     console.dir(req.body, { depth: 1 });
-    return res.status(400).send({ status: 'invalid_request', message: `No event data found at path: ${eventDataPath || '(root)'}` });
+    return reply(400, { status: 'invalid_request', message: `No event data found at path: ${eventDataPath || '(root)'}` });
   }
 
   const eventName = getByPath(eventData, eventNameAttribute);
   if (!eventName) {
     console.error(`Invalid request body.\nMissing: eventNameAttribute "${eventNameAttribute}" in payload.`);
-    return res.status(400).send({ status: 'invalid_request', message: `Missing eventNameAttribute "${eventNameAttribute}" in payload` });
+    return reply(400, { status: 'invalid_request', message: `Missing eventNameAttribute "${eventNameAttribute}" in payload` });
   }
 
-  const { workspace: requestedWorkspace, error: workspaceError } = getWorkspace(req);
   if (workspaceError) {
     console.error('Invalid workspace in request path:', req.path);
-    return res.status(400).send({ status: 'invalid_request', message: workspaceError });
+    return reply(400, { status: 'invalid_request', message: workspaceError });
   }
-  const workspace = requestedWorkspace;
-  const dryRun = isDryRun(req);
-  // A dry run reports which workspace served the request and what would have been logged.
-  const dryBody = (body, wouldLog) => ({ status: body.status, ...(body.message && { message: body.message }),
-    dry_run: true, workspace, wouldLog });
   if (!isSafeEventName(eventName)) {
     console.error('Invalid event name:', eventName);
-    return res.status(400).send({ status: 'invalid_request', message: 'Invalid event name' });
+    return reply(400, { status: 'invalid_request', message: 'Invalid event name' });
   }
 
   loadJsonFromGCS(schemaObjectPath(workspace, eventName))
     .then((masterSchema) => {
       if (!masterSchema) {
         console.error('No valid schema found for', eventName, 'in workspace', workspace);
-        const notFound = { status: 'schema_not_found', message: `Schema not found for event: ${eventName}` };
-        return res.status(404).send(dryRun ? dryBody(notFound, 0) : notFound);
+        return reply(404, { status: 'schema_not_found', message: `Schema not found for event: ${eventName}` });
       }
       try {
         // The log arrays are shared by every request in this instance. Everything from the reset
@@ -79,9 +81,9 @@ exports.validateEvent = (req, res) => {
         if (dryRun) {
           const failed = errors.length > 0;
           console.log('Dry run:', failed ? 'validation errors' : 'valid', 'workspace', workspace, '- nothing logged');
-          return res.status(failed ? 400 : 200).send(dryBody(
+          return reply(failed ? 400 : 200,
             failed ? { status: 'validation_failed', message: 'Validation errors occurred' } : { status: 'event valid' },
-            failed ? errors.length + fields.length : valid.length + fields.length));
+            failed ? errors.length + fields.length : valid.length + fields.length);
         }
         if (errors.length > 0) {
           console.log('Validation errors found:', errors);
@@ -105,12 +107,12 @@ exports.validateEvent = (req, res) => {
         return res.status(200).send({ status: 'event valid', eventsLogged: 0 });
       } catch (err) {
         console.error('Error during validation or logging:', err);
-        return res.status(500).send({ status: 'error', message: 'Internal server error' });
+        return reply(500, { status: 'error', message: 'Internal server error' });
       }
     })
     .catch((err) => {
       console.error('Error loading schema from GCS:', err);
-      return res.status(500).send({ status: 'error', message: 'Internal server error' });
+      return reply(500, { status: 'error', message: 'Internal server error' });
     });
 };
 
