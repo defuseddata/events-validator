@@ -1,0 +1,180 @@
+#!/bin/bash
+#
+# Tests for the "Sync changed files to GCS" step of terraform_backend/templates/sync-to-gcs.yml.
+# The step's script is taken from the template itself (so the tests follow the real text), the
+# GitHub expressions are replaced with test values, and `gsutil` is a stub that keeps the bucket
+# in a local directory. Nothing here talks to GitHub or GCP. Needs ruby (YAML parsing).
+# Run: tests/sync-workflow.test.sh
+
+set -u
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEMPLATE="$ROOT/terraform_backend/templates/sync-to-gcs.yml"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); }
+bad() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
+check() { if eval "$2"; then ok; else bad "$1"; fi; }
+
+command -v ruby >/dev/null || { echo "ruby is required"; exit 1; }
+
+# The step's script, with the expressions the runner would fill in.
+ruby -ryaml -e '
+  wf = YAML.load_file(ARGV[0])
+  step = wf["jobs"]["sync-to-gcs"]["steps"].find { |s| s["name"] == "Sync changed files to GCS" }
+  abort "step not found" unless step
+  print step["run"]
+' "$TEMPLATE" > "$T/step.raw" || exit 1
+sed -e 's/\${{ env\.GCS_BUCKET }}/test-bucket/g' -e 's/\${{ env\.SCHEMA_PATH }}/schemas/g' \
+    -e 's/\${{ github\.sha }}/run-sha/g' "$T/step.raw" > "$T/step.sh"
+if grep -q '\${{' "$T/step.sh"; then echo "unreplaced expression in the step:"; grep -n '\${{' "$T/step.sh"; exit 1; fi
+
+# gsutil stub: the bucket gs://test-bucket is the directory $BUCKET_DIR.
+mkdir -p "$T/stubs"
+cat > "$T/stubs/gsutil" <<'STUB'
+#!/bin/bash
+echo "gsutil $*" >> "$STUB_CALLS"
+prefix="gs://test-bucket/"
+nomatch() { echo "CommandException: One or more URLs matched no objects." >&2; exit 1; }
+case "$1" in
+  cp) mkdir -p "$(dirname "$BUCKET_DIR/${3#$prefix}")"; cp "$2" "$BUCKET_DIR/${3#$prefix}" ;;
+  rm) f="$BUCKET_DIR/${2#$prefix}"; [ -f "$f" ] || { echo "No URLs matched" >&2; exit 1; }; rm "$f" ;;
+  ls)
+    [ "${STUB_LS_FAIL:-0}" = 1 ] && { echo "AccessDeniedException: 403" >&2; exit 1; }
+    pat="${2#$prefix}"
+    case "$pat" in
+      *'/**') dir="$BUCKET_DIR/${pat%/\*\*}"; [ -d "$dir" ] || nomatch
+              out=$(cd "$BUCKET_DIR" && find "${pat%/\*\*}" -type f | sort | sed "s#^#$prefix#") ;;
+      '**.json') out=$(cd "$BUCKET_DIR" && find . -name '*.json' -type f | sed 's#^\./##' | sort | sed "s#^#$prefix#") ;;
+      *) out=$(cd "$BUCKET_DIR" && for f in $pat; do [ -f "$f" ] && echo "$prefix$f"; done) ;;
+    esac
+    [ -n "$out" ] || nomatch
+    printf '%s\n' "$out" ;;
+esac
+STUB
+# git stub: only `git ls-remote origin refs/heads/main`, answering $STUB_MAIN_SHA (the run's own
+# commit, "run-sha", unless a test says otherwise).
+cat > "$T/stubs/git" <<'STUB'
+#!/bin/bash
+[ "$1 $2 $3" = "ls-remote origin refs/heads/main" ] || exit 1
+printf '%s\trefs/heads/main\n' "${STUB_MAIN_SHA:-run-sha}"
+STUB
+chmod +x "$T/stubs/gsutil" "$T/stubs/git"
+
+# fresh: an empty checkout ($REPO) and bucket ($BUCKET).
+fresh() {
+  CASE="$(mktemp -d "$T/case.XXXXXX")"
+  REPO="$CASE/repo"; BUCKET="$CASE/bucket"
+  mkdir -p "$REPO/schemas" "$BUCKET"
+  : > "$CASE/calls"
+}
+put()  { mkdir -p "$(dirname "$REPO/$1")"; echo '{}' > "$REPO/$1"; }     # file in the checkout
+obj()  { mkdir -p "$(dirname "$BUCKET/$1")"; echo '{}' > "$BUCKET/$1"; } # object in the bucket
+has()  { [ -f "$BUCKET/$1" ]; }
+# run <force true|false> <changed files, one per line>
+run() {
+  OUT="$(cd "$REPO" && CHANGED_FILES="$2" FORCE_SYNC="$1" STUB_CALLS="$CASE/calls" BUCKET_DIR="$BUCKET" \
+         RUNNER_TEMP="$CASE" PATH="$T/stubs:$PATH" bash -eo pipefail "$T/step.sh" 2>&1)"
+  RC=$?
+}
+
+echo "uploads and removals (unchanged behaviour)"
+fresh; put schemas/purchase.json; put schemas/team-a/login.json; obj old.json
+run false "schemas/purchase.json
+schemas/team-a/login.json
+schemas/old.json"
+check "exit 0" '[ $RC -eq 0 ]'
+check "uploads default and workspace schemas" 'has purchase.json && has team-a/login.json'
+check "removes a schema deleted from the repo" '! has old.json'
+
+echo "the root repo.json is never removed"
+fresh; obj repo.json; obj purchase.json
+run false "schemas/repo.json"
+check "root repo.json stays" 'has repo.json'
+fresh; obj repo.json
+run true ""
+check "root repo.json stays on a force sync too" 'has repo.json'
+
+echo "a whole workspace removed: its repo.json goes too, after its schemas"
+fresh; put schemas/purchase.json; obj team-a/login.json; obj team-a/repo.json; obj repo.json
+run false "schemas/team-a/login.json
+schemas/team-a/repo.json"
+check "exit 0" '[ $RC -eq 0 ]'
+check "schema and registry removed" '! has team-a/login.json && ! has team-a/repo.json'
+check "root repo.json untouched" 'has repo.json'
+check "the registry is removed after the schema" '[ "$(grep -n "rm gs://test-bucket/team-a/repo.json" "$CASE/calls" | cut -d: -f1)" -gt "$(grep -n "rm gs://test-bucket/team-a/login.json" "$CASE/calls" | cut -d: -f1)" ]'
+
+echo "only the registry removed while the workspace still has schemas: it stays"
+fresh; put schemas/team-a/login.json; obj team-a/login.json; obj team-a/repo.json
+run false "schemas/team-a/repo.json"
+check "registry kept" 'has team-a/repo.json'
+
+echo "workspace gone from the repo but other objects still in the bucket: registry kept"
+fresh; obj team-a/manual.json; obj team-a/repo.json
+run false "schemas/team-a/repo.json"
+check "registry kept, says why" 'has team-a/repo.json && echo "$OUT" | grep -q "other objects under team-a/"'
+
+echo "a failed bucket listing is not read as 'nothing else there'"
+fresh; obj team-a/repo.json
+STUB_LS_FAIL=1 run false "schemas/team-a/repo.json"
+check "exit 0, registry kept, warning shown" '[ $RC -eq 0 ] && has team-a/repo.json && echo "$OUT" | grep -q "::warning::.*cannot list team-a/"'
+fresh; obj sandbox-web/repo.json
+STUB_LS_FAIL=1 run true ""
+check "force sync: a failed listing is a warning, nothing removed" '[ $RC -eq 0 ] && has sandbox-web/repo.json && echo "$OUT" | grep -q "::warning::Could not look for orphaned"'
+
+echo "force sync clears registries orphaned before this rule existed"
+fresh; put schemas/purchase.json; put schemas/team-b/x.json; put schemas/team-b/repo.json
+obj repo.json; obj sandbox-web/repo.json; obj team-b/repo.json; obj team-c/repo.json; obj team-c/manual.json
+run true "schemas/purchase.json
+schemas/team-b/x.json
+schemas/team-b/repo.json"
+check "exit 0" '[ $RC -eq 0 ]'
+check "orphan registry removed" '! has sandbox-web/repo.json'
+check "registry of an existing workspace kept" 'has team-b/repo.json'
+check "registry with other objects in the bucket kept" 'has team-c/repo.json'
+check "root repo.json kept" 'has repo.json'
+
+echo "a normal push does not sweep old orphans"
+fresh; obj sandbox-web/repo.json; put schemas/purchase.json
+run false "schemas/purchase.json"
+check "old orphan untouched without force sync" 'has sandbox-web/repo.json'
+
+echo "a workspace removed over two pushes: repo.json first, schemas later"
+fresh; put schemas/team-a/login.json; obj team-a/login.json; obj team-a/repo.json
+run false "schemas/team-a/repo.json"
+check "push 1 keeps the registry (schemas still there)" 'has team-a/repo.json'
+rm "$REPO/schemas/team-a/login.json"
+run false "schemas/team-a/login.json"
+check "push 2 removes the schema and the orphaned registry" '! has team-a/login.json && ! has team-a/repo.json'
+
+echo "only the run for the newest commit on main removes a registry"
+fresh; obj team-a/repo.json
+STUB_MAIN_SHA=newer-sha run false "schemas/team-a/repo.json"
+check "an older run keeps it and says why" '[ $RC -eq 0 ] && has team-a/repo.json && echo "$OUT" | grep -q "a newer commit is on main"'
+
+echo "an object that only looks like repo.json is another object"
+fresh; obj team-a/repo.json; obj team-a/repoXjson
+run false "schemas/team-a/repo.json"
+check "registry kept" 'has team-a/repo.json'
+
+echo "a workspace already empty in the bucket is not reported as a listing error"
+fresh
+run false "schemas/team-a/repo.json"
+check "quiet, exit 0" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "cannot list"'
+
+echo "a folder name with a space does not turn into other workspace names"
+fresh; obj a/repo.json; obj team/repo.json
+run false 'schemas/team a/repo.json
+schemas/team a/x.json'
+check "registries of 'a' and 'team' untouched" 'has a/repo.json && has team/repo.json'
+
+echo "odd folder names are never acted on"
+fresh; obj 'Bad Name/repo.json'
+run false 'schemas/Bad Name/repo.json'
+check "kept" 'has "Bad Name/repo.json"'
+
+echo
+echo "passed: $PASS, failed: $FAIL"
+[ "$FAIL" -eq 0 ]

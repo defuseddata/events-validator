@@ -146,8 +146,8 @@ Example:
 
 - Syncs to GCS only on push to `main`; the validator reads the bucket root
 - On pull requests to `main` it validates JSON syntax and comments with the changed schemas (no sync)
-- Detects changed files (incremental sync) and removes schemas deleted from the repo (`repo.json` is never deleted)
-- A manual run (`workflow_dispatch`) syncs only from `main` and always re-uploads every schema (there is no previous commit to diff against), with or without `force_sync`; it does not remove schemas deleted from the repo
+- Detects changed files (incremental sync) and removes schemas deleted from the repo. The root `repo.json` is never deleted; a workspace's `schemas/<ws>/repo.json` is removed from the bucket only together with the whole workspace (no `schemas/<ws>/*.json` left in the repo and nothing else under `<ws>/` in the bucket)
+- A manual run (`workflow_dispatch`) syncs only from `main` and always re-uploads every schema (there is no previous commit to diff against), with or without `force_sync`; it does not remove schemas deleted from the repo. With `force_sync` it also removes registries (`<ws>/repo.json`) left in the bucket by workspaces that no longer exist in the repo
 
 ## Local Development
 

@@ -178,27 +178,96 @@ jobs:
       - name: Sync changed files to GCS
         env:
           CHANGED_FILES: ${{ needs.detect-changes.outputs.changed_files }}
+          FORCE_SYNC: ${{ github.event_name == 'workflow_dispatch' && inputs.force_sync }}
         run: |
           echo "Syncing to GCS bucket: ${{ env.GCS_BUCKET }}"
           echo "Files to sync:"
           echo "$CHANGED_FILES"
 
+          export LC_ALL=C   # [a-z] must not match uppercase letters in other locales
+          BUCKET_URL="gs://${{ env.GCS_BUCKET }}"
+
+          # A workspace's repo.json (parameter registry) is removed from the bucket only together with
+          # the whole workspace: when the repository has no schemas/<ws>/*.json left AND the bucket
+          # holds nothing else under <ws>/. The root repo.json (default workspace) is never removed.
+          # Only a run for the newest commit on main decides: an older run that finishes late must not
+          # delete a registry a newer push has just put back.
+          is_latest_main() {
+            local head
+            head=$(git ls-remote origin refs/heads/main 2>/dev/null | cut -f1)
+            [ -n "$head" ] && [ "$head" = "${{ github.sha }}" ]
+          }
+          remove_orphan_registry() {
+            local ws="$1" listing others
+            [[ "$ws" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || return 0
+            if compgen -G "${{ env.SCHEMA_PATH }}/$ws/*.json" > /dev/null; then
+              return 0   # the workspace still exists in the repository
+            fi
+            # Only an answer counts: a failed listing must not be taken for "nothing else there".
+            if ! listing=$(gsutil ls "$BUCKET_URL/$ws/**" 2>"$RUNNER_TEMP/ls-err"); then
+              if grep -q "matched no objects" "$RUNNER_TEMP/ls-err"; then
+                return 0   # nothing left under <ws>/, the registry included
+              fi
+              echo "::warning::Keeping $BUCKET_URL/$ws/repo.json: cannot list $ws/ in the bucket ($(head -c 200 "$RUNNER_TEMP/ls-err"))"
+              return 0
+            fi
+            others=$(printf '%s\n' "$listing" | grep -F -x -v -e "$BUCKET_URL/$ws/repo.json" | grep -v '^$' || true)
+            if [ -n "$others" ]; then
+              echo "Keeping $BUCKET_URL/$ws/repo.json: the bucket still has other objects under $ws/"
+              return 0
+            fi
+            if ! printf '%s\n' "$listing" | grep -F -x -q "$BUCKET_URL/$ws/repo.json"; then
+              return 0
+            fi
+            if ! is_latest_main; then
+              echo "::warning::Keeping $BUCKET_URL/$ws/repo.json: a newer commit is on main; that run or a force sync removes it"
+              return 0
+            fi
+            echo "Deleting $BUCKET_URL/$ws/repo.json (workspace $ws removed from the repo)"
+            gsutil rm "$BUCKET_URL/$ws/repo.json" || echo "Already absent: $BUCKET_URL/$ws/repo.json"
+          }
+
+          # Workspaces that lost a file in this push: once their schemas are gone (below), their
+          # registry may be an orphan, whichever push removed repo.json itself.
+          TOUCHED_WORKSPACES=()
           # One path per line: file names can contain spaces
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             # schemas/x.json -> x.json (default workspace), schemas/<ws>/x.json -> <ws>/x.json
             OBJECT="${file#${{ env.SCHEMA_PATH }}/}"
             FILENAME=$(basename "$file")
-            DEST="gs://${{ env.GCS_BUCKET }}/${OBJECT}"
+            DEST="$BUCKET_URL/${OBJECT}"
             if [ -f "$file" ]; then
               echo "Uploading $file -> $DEST"
               gsutil cp "$file" "$DEST"
-            elif [ "$FILENAME" != "repo.json" ]; then
+              continue
+            fi
+            if [ "$FILENAME" != "repo.json" ]; then
               # File was removed from the repo - remove it from GCS as well
               echo "Deleting $DEST (removed from repo)"
               gsutil rm "$DEST" || echo "Already absent: $DEST"
             fi
+            if [[ "$OBJECT" == */* ]]; then
+              TOUCHED_WORKSPACES+=("${OBJECT%%/*}")
+            fi
           done <<< "$CHANGED_FILES"
+
+          for ws in "${TOUCHED_WORKSPACES[@]+"${TOUCHED_WORKSPACES[@]}"}"; do
+            remove_orphan_registry "$ws"
+          done
+
+          # A full sync also clears registries left behind by workspaces removed before this rule existed.
+          if [ "$FORCE_SYNC" = "true" ]; then
+            if registries=$(gsutil ls "$BUCKET_URL/*/repo.json" 2>"$RUNNER_TEMP/ls-err"); then
+              while IFS= read -r obj; do
+                [ -z "$obj" ] && continue
+                ws="${obj#$BUCKET_URL/}"
+                remove_orphan_registry "${ws%%/*}"
+              done <<< "$registries"
+            elif ! grep -q "matched no objects" "$RUNNER_TEMP/ls-err"; then
+              echo "::warning::Could not look for orphaned workspace registries: $(head -c 200 "$RUNNER_TEMP/ls-err")"
+            fi
+          fi
 
       - name: Verify sync
         run: |
