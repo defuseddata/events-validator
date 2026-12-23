@@ -32,6 +32,29 @@ anything. If you run Terraform yourself with an older version, it stops with a s
 The event name (the field set by `EVENT_NAME_ATTRIBUTE`, `event_name` by default) is now part of
 the schema's object name inside a workspace folder, so it is checked before any schema is read: it
 must be a non-empty string of at most 200 characters, without `/`, `\`, control characters or a
-leading `.`. **A number or boolean is rejected with `400 Invalid event name`**, where earlier
-versions turned it into text (`123` looked up `123.json`). Senders that put a number there must
+leading `.`. **A number or `true` is rejected with `400 Invalid event name`**, where earlier
+versions turned it into text (`123` looked up `123.json`); `0`, `false` and an empty string count
+as a missing event name (`400 Missing eventNameAttribute ...`). Senders that put a number there must
 send it as a string (`"123"`).
+
+## Requests to an unknown path are refused
+
+The validator answers `POST /eventsValidator` (default workspace) and
+`POST /eventsValidator/<workspace>`. Any other path now gets `400 Unknown path` instead of being
+served by the default workspace. Through the API Gateway nothing changes. It matters only if
+something calls the function's own URL directly (with an IAM identity) on a different path.
+
+## Schemas in nested folders are flagged
+
+Only `schemas/*.json` (default workspace) and `schemas/<workspace>/*.json` are synced; files in
+deeper folders never were. They may stay there (an archive folder, for example), but the updated
+sync workflow (`./update-workflows.sh`) now shows a warning for each of them, so nobody expects
+them to reach the validator. The check does not fail and the sync of the other files runs.
+
+## Reserved event name `repo`
+
+`repo.json` is the parameter registry, not a schema. The UI no longer saves a schema named `repo`
+(it would have overwritten the registry), and the validator answers `400 Invalid event name` for an
+event called `repo` instead of reading the registry as its schema. The UI also refuses names the
+validator cannot use (`/`, `\`, control characters, a leading `.`, spaces at either end, more
+than 200 characters) and drops spaces typed at either end of a new name.
