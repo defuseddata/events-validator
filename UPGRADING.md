@@ -26,3 +26,12 @@ schemas at all (in the default workspace or in any other workspace).
 The `removed` blocks need Terraform 1.7+. `install.sh` checks the version before it writes
 anything. If you run Terraform yourself with an older version, it stops with a syntax error in
 `storage.tf` / `github_sync.tf`.
+
+## Event names must be strings
+
+The event name (the field set by `EVENT_NAME_ATTRIBUTE`, `event_name` by default) is now part of
+the schema's object name inside a workspace folder, so it is checked before any schema is read: it
+must be a non-empty string of at most 200 characters, without `/`, `\`, control characters or a
+leading `.`. **A number or boolean is rejected with `400 Invalid event name`**, where earlier
+versions turned it into text (`123` looked up `123.json`). Senders that put a number there must
+send it as a string (`"123"`).
