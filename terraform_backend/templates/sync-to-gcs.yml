@@ -58,6 +58,17 @@ jobs:
           done
           exit $status
 
+      - name: Reject schemas in nested folders
+        run: |
+          # Only schemas/*.json and schemas/<workspace>/*.json are synced and read by the validator.
+          # A file one level deeper would pass silently and never reach the bucket, so fail loudly.
+          status=0
+          while IFS= read -r file; do
+            echo "::error file=$file::$file: schemas live in ${{ env.SCHEMA_PATH }}/ (default workspace) or ${{ env.SCHEMA_PATH }}/<workspace>/ only; nested folders are not supported"
+            status=1
+          done < <(find ${{ env.SCHEMA_PATH }} -mindepth 3 -name '*.json' -type f | sort)
+          exit $status
+
       - name: Validate JSON syntax
         run: |
           echo "Validating JSON syntax..."
