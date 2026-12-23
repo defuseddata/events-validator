@@ -8,6 +8,7 @@ from google.cloud import bigquery
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from helpers.gcp import get_bq_client
+from helpers.workspace import DEFAULT_WORKSPACE, get_current_workspace
 
 # Load .env file - override=True ensures .env values take precedence over OS env vars
 load_dotenv(override=True)
@@ -18,8 +19,22 @@ BQ_PROJECT = os.environ.get("GCP_PROJECT")
 BQ_DATASET = os.environ.get("BQ_DATASET", "event_data_dataset")
 BQ_TABLE = os.environ.get("BQ_TABLE", "event_data_table")
 
+
+def workspace_condition(workspace: str):
+    """SQL condition and query parameters that keep only rows of `workspace`.
+
+    The validator writes `default` rows with a NULL workspace, so `default` maps to
+    `IS NULL`. Both forms compare the bare column (no COALESCE), so clustering on
+    `workspace` still prunes. The name only ever travels as a query parameter.
+    """
+    if workspace == DEFAULT_WORKSPACE:
+        return "workspace IS NULL", []
+    return "workspace = @workspace", [bigquery.ScalarQueryParameter("workspace", "STRING", workspace)]
+
+
+# `workspace` is an argument (not read inside) so it is part of the cache key.
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_data(start_date, end_date) -> pl.DataFrame:
+def fetch_data(start_date, end_date, workspace: str) -> pl.DataFrame:
     client = get_bq_client()
     if not client:
         return pl.DataFrame()
@@ -29,6 +44,7 @@ def fetch_data(start_date, end_date) -> pl.DataFrame:
         return pl.DataFrame()
 
     table_ref = f"`{BQ_PROJECT}.{BQ_DATASET}.{BQ_TABLE}`"
+    ws_condition, ws_params = workspace_condition(workspace)
 
     query = f"""
         SELECT
@@ -42,11 +58,13 @@ def fetch_data(start_date, end_date) -> pl.DataFrame:
             status
         FROM {table_ref}
         WHERE date_utc BETWEEN @start_date AND @end_date
+          AND {ws_condition}
     """
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
             bigquery.ScalarQueryParameter("start_date", "DATE", start_date),
             bigquery.ScalarQueryParameter("end_date", "DATE", end_date),
+            *ws_params,
         ]
     )
     
@@ -208,6 +226,8 @@ def compute_anchor_range(anchor: str, unit: str, n: int, today):
 
 def render_validation_report():
     st.title("Validation Report")
+    workspace = get_current_workspace()
+    st.caption(f"Workspace: {workspace}")
 
     # Date Range Selector
     with st.sidebar:
@@ -252,7 +272,7 @@ def render_validation_report():
 
     # Fetch Data
     with st.spinner("Fetching data..."):
-        df = fetch_data(start_date, end_date)
+        df = fetch_data(start_date, end_date, workspace)
 
     if not df.is_empty():
         # Get unique event names for filter
