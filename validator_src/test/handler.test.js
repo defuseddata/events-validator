@@ -159,6 +159,13 @@ test('dry run: request errors have the dry-run shape too', async () => {
   assert.equal(loaded.length, 0, 'no schema is loaded for a rejected request');
 });
 
+test('a wrong path is reported before any problem with the body', async () => {
+  const r = await call('/wrong-path', { other: 1 });
+  assert.equal(r.code, 400);
+  assert.match(r.body.message, /Unknown path/);
+  assert.equal(loaded.length, 0);
+});
+
 test('without dry_run, request errors keep the plain shape', async () => {
   const r = await call('/eventsValidator/Bad_WS', { event_name: 'login' });
   assert.equal(r.code, 400);

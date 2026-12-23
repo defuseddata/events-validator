@@ -35,6 +35,12 @@ exports.validateEvent = (req, res) => {
     console.error('Missing GCP configuration:\n', 'Bucket:', BUCKET_NAME, 'Dataset:', BQ_DATASET, 'Table:', BQ_TABLE);
     return reply(400, { status: 'config_error', message: 'Function configuration is incomplete' });
   }
+  // The path is checked before the body: a request sent to the wrong address should be told so,
+  // not asked to fix a payload that may be fine.
+  if (workspaceError) {
+    console.error('Invalid workspace in request path:', req.path);
+    return reply(400, { status: 'invalid_request', message: workspaceError });
+  }
   if (!req.body) {
     console.error('Invalid request body. No body present.');
     return reply(400, { status: 'invalid_request', message: 'No request body present' });
@@ -52,10 +58,6 @@ exports.validateEvent = (req, res) => {
     return reply(400, { status: 'invalid_request', message: `Missing eventNameAttribute "${eventNameAttribute}" in payload` });
   }
 
-  if (workspaceError) {
-    console.error('Invalid workspace in request path:', req.path);
-    return reply(400, { status: 'invalid_request', message: workspaceError });
-  }
   if (!isSafeEventName(eventName)) {
     console.error('Invalid event name:', eventName);
     return reply(400, { status: 'invalid_request', message: 'Invalid event name' });
@@ -89,7 +91,7 @@ exports.validateEvent = (req, res) => {
           console.log('Validation errors found:', errors);
           logEventsToBigquery(errors);
           logEventsToBigquery(fields);
-          return res.status(400).send({
+          return reply(400, {
             status: 'validation_failed',
             message: 'Validation errors occurred',
             errorsLogged: errors.length,
@@ -99,12 +101,12 @@ exports.validateEvent = (req, res) => {
           console.log('Valid events found:', valid);
           logEventsToBigquery(valid);
           logEventsToBigquery(fields);
-          return res.status(200).send({
+          return reply(200, {
             status: 'event valid',
             eventsLogged: valid.length,
           });
         }
-        return res.status(200).send({ status: 'event valid', eventsLogged: 0 });
+        return reply(200, { status: 'event valid', eventsLogged: 0 });
       } catch (err) {
         console.error('Error during validation or logging:', err);
         return reply(500, { status: 'error', message: 'Internal server error' });

@@ -10,7 +10,8 @@ test('no workspace segment means the default workspace', () => {
 });
 
 test('a path that is not a route of the API is refused, not served by default', () => {
-  for (const path of ['/anything', '/demo-a', '/eventsvalidator/team-a', '/events/team-a']) {
+  for (const path of ['/anything', '/demo-a', '/eventsvalidator/team-a', '/events/team-a',
+                      '/v1/eventsValidator/team-b', '/x/y/eventsValidator', '/anything/eventsValidator/team-a']) {
     const r = getWorkspace({ path });
     assert.equal(r.workspace, null, path);
     assert.match(r.error, /Unknown path/, path);
@@ -21,7 +22,6 @@ test('workspace is the segment after eventsValidator', () => {
   assert.equal(getWorkspace({ path: '/eventsValidator/team-a' }).workspace, 'team-a');
   assert.equal(getWorkspace({ path: '/eventsValidator/team-a/' }).workspace, 'team-a');
   assert.equal(getWorkspace({ path: '/eventsValidator/demo-a_2' }).workspace, 'demo-a_2');
-  assert.equal(getWorkspace({ path: '/v1/eventsValidator/team-b' }).workspace, 'team-b');
 });
 
 test('bad workspace names are rejected', () => {
@@ -34,8 +34,8 @@ test('bad workspace names are rejected', () => {
 });
 
 test('event names cannot reach into another workspace or climb up', () => {
-  for (const ok of ['purchase', 'add_to_cart', 'Page Summary', 'a.b']) assert.equal(isSafeEventName(ok), true, ok);
-  for (const bad of ['team-a/purchase', '../x', '..', '.hidden', 'a\\b', 'a\nb', '', 'x'.repeat(201), 123, null, undefined, {}]) {
+  for (const ok of ['purchase', 'add_to_cart', 'Page Summary', 'a.b', 'repository', 'Repo']) assert.equal(isSafeEventName(ok), true, ok);
+  for (const bad of ['team-a/purchase', '../x', '..', '.hidden', 'a\\b', 'a\nb', '', 'x'.repeat(201), 123, null, undefined, {}, 'repo']) {
     assert.equal(isSafeEventName(bad), false, String(bad));
   }
 });

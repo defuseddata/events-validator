@@ -15,17 +15,16 @@ const WORKSPACE_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 function getWorkspace(req) {
   const path = typeof req?.path === 'string' ? req.path : '';
   const segments = path.split('/').filter(Boolean);
-  const routeIdx = segments.indexOf(ROUTE_SEGMENT);
-
   // API Gateway forwards /eventsValidator with a constant address, so the function sees "/": the
-  // default workspace. Any other path without the route segment is not a route of this API; it is
-  // refused instead of being served silently by the default workspace.
-  if (routeIdx === -1) {
-    if (segments.length === 0) return { workspace: DEFAULT_WORKSPACE, error: null };
+  // default workspace. /eventsValidator/<workspace> arrives with its full path. Any other path is not
+  // a route of this API (the route segment must come first); it is refused instead of being served
+  // silently by some workspace.
+  if (segments.length === 0) return { workspace: DEFAULT_WORKSPACE, error: null };
+  if (segments[0] !== ROUTE_SEGMENT) {
     return { workspace: null, error: 'Unknown path: use /eventsValidator or /eventsValidator/<workspace>' };
   }
 
-  const rest = segments.slice(routeIdx + 1);
+  const rest = segments.slice(1);
   if (rest.length === 0) return { workspace: DEFAULT_WORKSPACE, error: null };
   if (rest.length > 1) return { workspace: null, error: 'Invalid workspace path' };
   if (!WORKSPACE_RE.test(rest[0])) {
@@ -40,14 +39,19 @@ function getWorkspace(req) {
 /**
  * The event name becomes part of a storage object name, so it must not be able
  * to point into another workspace's folder ("other-ws/purchase") or climb up.
+ * "repo" is reserved: repo.json is the parameter registry, not a schema. The UI applies the same
+ * rule when a schema is created (streamlit_ev/app/helpers/event_names.py).
  */
+const RESERVED_EVENT_NAMES = new Set(['repo']);
+
 function isSafeEventName(name) {
   return (
     typeof name === 'string' &&
     name.length > 0 &&
     name.length <= 200 &&
     !/[/\\\u0000-\u001f]/.test(name) &&
-    !name.startsWith('.')
+    !name.startsWith('.') &&
+    !RESERVED_EVENT_NAMES.has(name)
   );
 }
 
