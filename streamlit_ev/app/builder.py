@@ -21,6 +21,7 @@ from helpers.storage import (
     list_schemas,
 )
 from helpers.components import render_branch_selector
+from helpers.event_names import event_name_problem
 
 def values_match(v1, v2, p_type):
     """Numeric-aware equality: '1' and '1.0' match for number fields."""
@@ -742,11 +743,12 @@ def render_builder():
     st.caption("(required — used as schema filename)")
 
     if not st.session_state.get("event_name"):
+        # Leading/trailing spaces are dropped: "purchase " would otherwise be saved as "purchase .json".
         st.session_state.event_name = st.text_input(
             "Enter event_name",
             placeholder="purchase",
             key="event_name_input",
-        )
+        ).strip()
     else:
         st.text_input(
             "Event name",
@@ -780,6 +782,11 @@ def render_builder():
         and not is_editing_loaded_schema
     )
     st.session_state.event_name_conflict = event_name_conflict
+    # The same rule as the validator, plus reserved names (e.g. "repo" would overwrite repo.json,
+    # which the conflict check above cannot see because the schema list leaves it out).
+    event_name_error = event_name_problem(st.session_state.event_name) if st.session_state.event_name else None
+    if event_name_error:
+        st.error(event_name_error)
     if event_name_conflict:
         st.error(
             f"A schema named '{st.session_state.event_name}' already exists. "
@@ -920,7 +927,7 @@ def render_builder():
 
         default_branch_blocked = direct_default_branch_save_blocked()
 
-        if event_name_conflict or schema_list_error or default_branch_blocked:
+        if event_name_conflict or event_name_error or schema_list_error or default_branch_blocked:
             if default_branch_blocked:
                 st.warning(
                     f"Saving straight to '{get_current_branch()}' is disabled: it is the production branch "

@@ -219,6 +219,10 @@ def write_schema(
     Returns:
         Tuple of (success, message).
     """
+    from helpers.event_names import unwritable_schema_file
+    problem = unwritable_schema_file(schema_name)
+    if problem:
+        return False, problem
     if GITHUB_CONFIGURED:
         from helpers.github import write_schema as gh_write_schema, get_current_branch
         branch = branch or get_current_branch()
