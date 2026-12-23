@@ -33,13 +33,14 @@ case "$MODE" in
   repo)
     command -v gh >/dev/null 2>&1 || die "gh is required."
     command -v git >/dev/null 2>&1 || die "git is required."
-    # Any JSON file under schemas/ counts: schemas/x.json (default workspace), schemas/<workspace>/x.json
-    # and the repo.json parameter registries, which the samples must not replace either. A repository without any commit has
+    # Any JSON file anywhere under schemas/ counts: schemas/x.json (default workspace),
+    # schemas/<workspace>/x.json, the repo.json parameter registries (which the samples must not
+    # replace either) and files in deeper folders (not synced, but still somebody's content). A repository without any commit has
     # no tree and GitHub answers 409 "Git Repository is empty": that alone means "no schemas". Any
     # other failure (permissions, network) is an error: guessing "empty" could push the samples
     # over schemas this script could not see.
     if COUNT="$(gh api "repos/$TARGET/git/trees/HEAD?recursive=1" \
-      --jq 'if .truncated then "truncated" else [.tree[] | select(.type=="blob") | .path | select(test("^schemas/([^/]+/)?[^/]+[.]json$"))] | length end' 2>"$TMP/err")"; then
+      --jq 'if .truncated then "truncated" else [.tree[] | select(.type=="blob") | .path | select(test("^schemas/.+[.]json$"))] | length end' 2>"$TMP/err")"; then
       # A very large repository comes back with a truncated tree that may hide schemas: do not guess.
       [ "$COUNT" != "truncated" ] || die "The file list of $TARGET is too large to check for existing schemas. Nothing was pushed; load the samples by hand if the repository really has none."
       case "$COUNT" in ''|*[!0-9]*) die "Unexpected answer while counting schemas in $TARGET." ;; esac

@@ -100,8 +100,10 @@ fresh; tree schemas/repo.json > "$CASE/tree.json"; run repo owner/name
 check "a lone repo.json is not overwritten: exits 3, nothing pushed" '[ $RC -eq 3 ] && nothing_pushed'
 fresh; tree schemas/team-a/repo.json > "$CASE/tree.json"; run repo owner/name
 check "a lone workspace repo.json: exits 3" '[ $RC -eq 3 ]'
-fresh; tree README.md .github/workflows/sync-to-gcs.yml schemas/team-a/deep/x.json schemas/notes.txt .gitkeep > "$CASE/tree.json"; run repo owner/name
-check "files outside the schema layout do not count: samples are pushed" '[ $RC -eq 0 ] && pushed'
+fresh; tree schemas/team-a/deep/x.json > "$CASE/tree.json"; run repo owner/name
+check "a file in a deeper folder is content too: exits 3, nothing pushed" '[ $RC -eq 3 ] && nothing_pushed'
+fresh; tree README.md .github/workflows/sync-to-gcs.yml schemas/notes.txt .gitkeep docs/x.json > "$CASE/tree.json"; run repo owner/name
+check "non-JSON files and JSON outside schemas/ do not count: samples are pushed" '[ $RC -eq 0 ] && pushed'
 
 echo "repo: a truncated file list is not read as 'no schemas'"
 fresh; echo '{"truncated":true,"tree":[]}' > "$CASE/tree.json"; run repo owner/name
