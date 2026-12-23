@@ -58,16 +58,18 @@ jobs:
           done
           exit $status
 
-      - name: Reject schemas in nested folders
+      - name: Flag files in nested folders
         run: |
           # Only schemas/*.json and schemas/<workspace>/*.json are synced and read by the validator.
-          # A file one level deeper would pass silently and never reach the bucket, so fail loudly.
-          status=0
+          # Deeper folders (an archive, say) are allowed in the repository, but their files never reach
+          # the bucket: say so on every run, so nobody expects them to work. A warning, not a failure:
+          # failing would also block the sync of the valid changes in the same push.
+          # Workflow command escaping: % CR LF everywhere, plus : and , inside a property.
+          esc_msg()  { local s="${1//%/%25}"; s="${s//$'\r'/%0D}"; printf '%s' "${s//$'\n'/%0A}"; }
+          esc_prop() { local s; s="$(esc_msg "$1")"; s="${s//:/%3A}"; printf '%s' "${s//,/%2C}"; }
           while IFS= read -r file; do
-            echo "::error file=$file::$file: schemas live in ${{ env.SCHEMA_PATH }}/ (default workspace) or ${{ env.SCHEMA_PATH }}/<workspace>/ only; nested folders are not supported"
-            status=1
+            echo "::warning file=$(esc_prop "$file")::$(esc_msg "$file") is NOT synced and the validator never reads it: schemas live in ${{ env.SCHEMA_PATH }}/ (default workspace) or ${{ env.SCHEMA_PATH }}/<workspace>/ only."
           done < <(find ${{ env.SCHEMA_PATH }} -mindepth 3 -name '*.json' -type f | sort)
-          exit $status
 
       - name: Validate JSON syntax
         run: |

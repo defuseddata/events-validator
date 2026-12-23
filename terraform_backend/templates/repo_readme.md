@@ -161,7 +161,10 @@ for f in schemas/*.json; do python3 -c "import json; json.load(open('$f'))"; don
 ## Contributing
 
 1. Create a feature branch: `git checkout -b feature/new-event-schema`
-2. Add or modify schemas in the `schemas/` directory
+2. Add or modify schemas in the `schemas/` directory: directly in `schemas/` for the default workspace,
+   or in `schemas/<workspace>/` (lowercase letters, digits, `-`, `_`) for another workspace. Deeper
+   folders (an archive, say) are allowed, but their files are never synced or read by the validator;
+   the "Validate Schemas" check shows a warning for each of them
 3. Ensure JSON is valid and follows the schema format
 4. Create a pull request
 5. After review and merge, schemas are automatically synced to GCS
