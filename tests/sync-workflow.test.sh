@@ -106,6 +106,17 @@ check "schema and registry removed" '! has team-a/login.json && ! has team-a/rep
 check "root repo.json untouched" 'has repo.json'
 check "the registry is removed after the schema" '[ "$(grep -n "rm gs://test-bucket/team-a/repo.json" "$CASE/calls" | cut -d: -f1)" -gt "$(grep -n "rm gs://test-bucket/team-a/login.json" "$CASE/calls" | cut -d: -f1)" ]'
 
+echo "a workspace folder of many files is checked once"
+fresh; for i in 1 2 3 4 5; do obj team-a/s$i.json; done; obj team-a/repo.json
+run false "schemas/team-a/s1.json
+schemas/team-a/s2.json
+schemas/team-a/s3.json
+schemas/team-a/s4.json
+schemas/team-a/s5.json
+schemas/team-a/repo.json"
+check "all removed" '! has team-a/s1.json && ! has team-a/s5.json && ! has team-a/repo.json'
+check "the bucket is listed once for the workspace" '[ "$(grep -c "ls gs://test-bucket/team-a/\*\*" "$CASE/calls")" -eq 1 ]'
+
 echo "only the registry removed while the workspace still has schemas: it stays"
 fresh; put schemas/team-a/login.json; obj team-a/login.json; obj team-a/repo.json
 run false "schemas/team-a/repo.json"

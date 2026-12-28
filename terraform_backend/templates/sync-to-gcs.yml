@@ -248,7 +248,12 @@ jobs:
               gsutil rm "$DEST" || echo "Already absent: $DEST"
             fi
             if [[ "$OBJECT" == */* ]]; then
-              TOUCHED_WORKSPACES+=("${OBJECT%%/*}")
+              # Once per workspace: removing a folder of 35 schemas must not list the bucket 35 times.
+              ws_of="${OBJECT%%/*}"; seen=0
+              for w in "${TOUCHED_WORKSPACES[@]+"${TOUCHED_WORKSPACES[@]}"}"; do
+                if [ "$w" = "$ws_of" ]; then seen=1; break; fi
+              done
+              if [ "$seen" -eq 0 ]; then TOUCHED_WORKSPACES+=("$ws_of"); fi
             fi
           done <<< "$CHANGED_FILES"
 
