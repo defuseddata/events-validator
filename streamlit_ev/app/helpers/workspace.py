@@ -122,14 +122,21 @@ def parse_workspaces(data) -> list:
 
     Expected shape: {"workspaces": [{"id": "demo-b", "name": "Demo B"}, ...]}.
     `default` always comes first and always exists (it is the pre-workspace layout), so a
-    missing file (`data` is None) means "only default". Entries with an invalid or duplicate
-    id, or an id of `default`, are skipped instead of breaking the whole list.
+    missing file (`data` is None) means "only default". A file with another shape raises
+    WorkspaceListError. Entries with an invalid or duplicate id, or an id of `default`, are
+    skipped instead of breaking the whole list.
     Returns: [{"id": ..., "name": ...}, ...]
     """
     result = [{"id": DEFAULT_WORKSPACE, "name": DEFAULT_WORKSPACE}]
+    if data is None:
+        return result
     entries = data.get("workspaces") if isinstance(data, dict) else None
     if not isinstance(entries, list):
-        return result
+        # A file that exists but has another shape (a bare list, a misspelled key) is broken, not
+        # "no workspaces": offering only default would send edits meant elsewhere into default.
+        raise WorkspaceListError(
+            'workspaces.json has an unexpected shape: expected {"workspaces": [{"id": ..., "name": ...}]}'
+        )
     seen = {DEFAULT_WORKSPACE}
     for entry in entries:
         ws_id = entry.get("id") if isinstance(entry, dict) else None

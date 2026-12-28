@@ -57,9 +57,13 @@ class ParseWorkspacesTests(unittest.TestCase):
         data = {"workspaces": [{"id": "demo-b", "name": "x" * 500}]}
         self.assertEqual(len(workspace.parse_workspaces(data)[1]["name"]), workspace.MAX_LABEL_LENGTH)
 
-    def test_wrong_shapes_fall_back_to_default(self):
-        for data in ([], "x", {"workspaces": "x"}, {"other": 1}, {"workspaces": None}):
-            self.assertEqual(workspace.parse_workspaces(data), DEFAULT_ONLY, repr(data))
+    def test_a_file_with_the_wrong_shape_is_an_error_not_only_default(self):
+        for data in ([], [{"id": "demo-a"}], "x", {"workspaces": "x"}, {"other": 1}, {"workspaces": None}):
+            with self.assertRaises(workspace.WorkspaceListError, msg=repr(data)):
+                workspace.parse_workspaces(data)
+
+    def test_an_empty_list_in_the_right_shape_is_only_default(self):
+        self.assertEqual(workspace.parse_workspaces({"workspaces": []}), DEFAULT_ONLY)
 
 
 class ReadWorkspacesFileTests(unittest.TestCase):

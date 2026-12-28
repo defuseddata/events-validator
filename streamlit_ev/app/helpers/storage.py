@@ -219,6 +219,8 @@ def write_schema(
     Returns:
         Tuple of (success, message).
     """
+    # Checked here for both modes (it is the only guard on the GCS path). github.write_schema checks
+    # again on purpose: write_multiple_schemas reaches it without passing through this function.
     from helpers.event_names import unwritable_schema_file
     problem = unwritable_schema_file(schema_name)
     if problem:
