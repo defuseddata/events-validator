@@ -42,14 +42,18 @@ cat > "$T/stubs/gh" <<'STUB'
 echo "gh $*" >> "$STUB_CALLS"
 case "$1" in
   api)
-    case "${STUB_API:-ok}" in
+    case "$2" in
+      */git/trees/*) ;;
+      *) echo "${STUB_DEFAULT_BRANCH:-main}"; exit 0 ;;   # repos/<owner>/<name> --jq .default_branch
+    esac
+    case "${STUB_API:-ok}" in   # the tree listing: a repository without commits, or no access
       empty) echo "gh: Git Repository is empty. (HTTP 409)" >&2; exit 1 ;;
       error) echo "gh: Resource not accessible by personal access token (HTTP 403)" >&2; exit 1 ;;
     esac
     filter=""; prev=""
     for a in "$@"; do [ "$prev" = "--jq" ] && filter="$a"; prev="$a"; done
     jq -r "$filter" < "$STUB_TREE" ;;
-  repo) [ "$2" = clone ] && git clone -q "$STUB_REMOTE" "$4" ;;
+  repo) [ "$2" = clone ] && git -c init.defaultBranch="${STUB_LOCAL_DEFAULT:-main}" clone -q "$STUB_REMOTE" "$4" 2>/dev/null ;;
 esac
 STUB
 # gcloud: `storage ls` answers per $STUB_LS (found | none | error); `storage cp` records the call.
@@ -118,8 +122,10 @@ fresh; STUB_API=error run repo owner/name
 check "fails with 1, clones and pushes nothing" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Cannot read" && ! grep -q "repo clone" "$CASE/calls" && nothing_pushed'
 
 echo "repo: the samples go to main only"
-fresh master; run repo owner/name
-check "a default branch other than main: fails with 1, nothing pushed" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "not .main." && [ -z "$(git --git-dir="$CASE/remote.git" ls-tree -r --name-only master 2>/dev/null)" ]'
+fresh master; STUB_DEFAULT_BRANCH=master run repo owner/name
+check "GitHub's default branch other than main: fails with 1, nothing pushed" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "not .main." && [ -z "$(git --git-dir="$CASE/remote.git" ls-tree -r --name-only master 2>/dev/null)" ] && ! grep -q "repo clone" "$CASE/calls"'
+fresh; STUB_API=empty STUB_LOCAL_DEFAULT=master run repo owner/name
+check "an empty repo cloned on a machine whose git defaults to master still gets main" '[ $RC -eq 0 ] && pushed && [ -z "$(git --git-dir="$CASE/remote.git" ls-tree -r --name-only master 2>/dev/null)" ]'
 
 echo "bucket: an empty bucket gets the samples, without overwriting"
 fresh; STUB_LS=none run bucket my-bucket

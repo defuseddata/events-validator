@@ -53,10 +53,19 @@ case "$MODE" in
       echo "The repository $TARGET already holds $COUNT schema file(s): the sample schemas are not added."
       exit 3
     fi
-    gh repo clone "$TARGET" "$TMP/repo" >/dev/null 2>&1 || die "Cannot clone $TARGET."
     # The sync workflow and the validator read the main branch: never put the samples elsewhere.
-    BRANCH="$(git -C "$TMP/repo" symbolic-ref --short HEAD 2>/dev/null || true)"
-    [ "$BRANCH" = "main" ] || die "The default branch of $TARGET is '${BRANCH:-unknown}', not 'main'. Nothing was pushed."
+    # GitHub says which branch is the default; the local clone cannot (in an empty repository its
+    # HEAD is named by this machine's init.defaultBranch, e.g. "master").
+    DEFAULT_BRANCH="$(gh api "repos/$TARGET" --jq '.default_branch' 2>"$TMP/err")" \
+      || die "Cannot read $TARGET: $(head -c 200 "$TMP/err")"
+    [ "$DEFAULT_BRANCH" = "main" ] || die "The default branch of $TARGET is '${DEFAULT_BRANCH:-unknown}', not 'main'. Nothing was pushed."
+    gh repo clone "$TARGET" "$TMP/repo" >/dev/null 2>&1 || die "Cannot clone $TARGET."
+    if git -C "$TMP/repo" rev-parse --verify --quiet HEAD >/dev/null; then
+      BRANCH="$(git -C "$TMP/repo" symbolic-ref --short HEAD 2>/dev/null || true)"
+      [ "$BRANCH" = "main" ] || die "The clone of $TARGET is on '${BRANCH:-unknown}', not 'main'. Nothing was pushed."
+    else
+      git -C "$TMP/repo" symbolic-ref HEAD refs/heads/main   # empty repository: first commit goes to main
+    fi
     mkdir -p "$TMP/repo/schemas"
     cp "$SAMPLES"/schemas/*.json "$TMP/repo/schemas/"
     cp "$SAMPLES/repo.json" "$TMP/repo/schemas/repo.json"
@@ -68,7 +77,7 @@ case "$MODE" in
       [ -n "$(git config user.name || true)" ] || GIT_ID+=(-c user.name="Events Validator installer")
       [ -n "$(git config user.email || true)" ] || GIT_ID+=(-c user.email="installer@users.noreply.github.com")
       git ${GIT_ID[@]+"${GIT_ID[@]}"} commit -m "Add the sample GA4 schemas" >/dev/null
-      git push origin main >/dev/null 2>"$TMP/err" || { echo "Error: cannot push to $TARGET: $(head -c 200 "$TMP/err")" >&2; exit 1; }
+      git push origin HEAD:main >/dev/null 2>"$TMP/err" || { echo "Error: cannot push to $TARGET: $(head -c 200 "$TMP/err")" >&2; exit 1; }
     )
     echo "Added $SAMPLE_COUNT sample schemas and repo.json to $TARGET (schemas/)."
     ;;
