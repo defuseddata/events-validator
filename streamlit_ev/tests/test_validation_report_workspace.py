@@ -130,5 +130,36 @@ class TestReportShowsWorkspace(unittest.TestCase):
         self.assertEqual(at.session_state["fetched_for"], ["demo-b"])
 
 
+
+class TestErrorsAreNotCached(unittest.TestCase):
+    def setUp(self):
+        validation_report.fetch_data.clear()
+        self.addCleanup(validation_report.fetch_data.clear)
+        self.client = MagicMock()
+        for p in (patch.object(validation_report, "get_bq_client", return_value=self.client),
+                  patch.object(validation_report, "BQ_PROJECT", "test-project")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_failed_query_is_retried_on_the_next_load(self):
+        ok = MagicMock()
+        ok.to_arrow.return_value = pa.table({"event_name": ["purchase"]})
+        self.client.query.side_effect = [RuntimeError("transient 503"), ok]
+        with patch.object(validation_report.st, "error") as err:
+            first = validation_report.load_data(START, END, "demo-b")
+        self.assertTrue(first.is_empty())
+        self.assertIn("transient 503", err.call_args[0][0])
+        second = validation_report.load_data(START, END, "demo-b")
+        self.assertEqual(second["event_name"].to_list(), ["purchase"])  # not the cached failure
+        self.assertEqual(self.client.query.call_count, 2)
+
+    def test_missing_workspace_column_gets_a_clear_message(self):
+        self.client.query.side_effect = RuntimeError("400 Unrecognized name: workspace at [12:15]")
+        with patch.object(validation_report.st, "error") as err:
+            df = validation_report.load_data(START, END, "default")
+        self.assertTrue(df.is_empty())
+        self.assertIn("no `workspace` column yet", err.call_args[0][0])
+
+
 if __name__ == "__main__":
     unittest.main()

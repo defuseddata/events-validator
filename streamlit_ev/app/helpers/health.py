@@ -21,6 +21,7 @@ tell. "skipped" means the check does not apply here or is not configured.
 
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -63,6 +64,11 @@ def endpoint_config() -> Dict[str, Optional[str]]:
     return {"host": host or None, "key": os.getenv("VALIDATOR_API_KEY") or None}
 
 
+# Statuses only the validator itself sends (the gateway never does).
+_VALIDATOR_STATUSES = ("schema_not_found", "event valid", "validation_failed", "invalid_request",
+                       "config_error", "error")
+
+
 def evaluate_endpoint(status_code: Optional[int], body: Any, error: Optional[str] = None) -> Dict[str, Any]:
     """Classify the answer to the dry-run request.
 
@@ -85,6 +91,13 @@ def evaluate_endpoint(status_code: Optional[int], body: Any, error: Optional[str
             return _result(name, ERROR, "The API key was rejected.",
                            f"The gateway answered {status_code} to the health check.",
                            "Ask the person who installed Events Validator to check the API key.")
+        if isinstance(body, dict) and body.get("status") in _VALIDATOR_STATUSES:
+            # A validator answered, but without the dry-run fields: it is an older version that
+            # ignores ?dry_run (e.g. the UI was updated before the function). Its route works.
+            return _result(name, WARN, "Events are being validated, but the validator is an older version.",
+                           f"It answered the test request ({body.get('status')}) without test-mode support, "
+                           "so this check cannot confirm everything.",
+                           "Ask your technical contact to finish updating Events Validator.")
         if status_code == 404:
             return _result(name, ERROR, "The endpoint address was not found.",
                            "The gateway answered 404: the address or its route is wrong.", down_action)
@@ -95,9 +108,15 @@ def evaluate_endpoint(status_code: Optional[int], body: Any, error: Optional[str
     if status in ("schema_not_found", "event valid", "validation_failed"):
         return _result(name, OK, "Events are being validated.",
                        "The validator answered a test request and can read the schemas.")
+    if status == "invalid_request" and body.get("workspace") is None:
+        # The validator refused the request PATH ("Unknown path", invalid workspace), before looking
+        # at the event: every real event sent the same way is refused too (e.g. a wrong gateway route).
+        return _result(name, ERROR, "Your events are not being validated right now.",
+                       f"The validator refused the endpoint address: {body.get('message', 'invalid request')}.",
+                       down_action)
     if status == "invalid_request":
-        # The validator is up, but its payload settings (EVENT_DATA_PATH / EVENT_NAME_ATTRIBUTE)
-        # differ from what the check sends. Reaching it is what matters here.
+        # The path is fine (a workspace was resolved), but the payload settings (EVENT_DATA_PATH /
+        # EVENT_NAME_ATTRIBUTE) differ from what the check sends. Reaching it is what matters here.
         return _result(name, OK, "Events are being validated.",
                        "The validator answered a test request. Its schema access was not checked "
                        "because the installation uses a custom event format.")
@@ -148,7 +167,8 @@ def parse_token_expiry(header: Optional[str]) -> Optional[datetime]:
 
 
 def evaluate_github(status_code: Optional[int], expires_at: Optional[datetime], has_token: bool,
-                    now: Optional[datetime] = None, error: Optional[str] = None) -> Dict[str, Any]:
+                    now: Optional[datetime] = None, error: Optional[str] = None,
+                    rate_limited: bool = False) -> Dict[str, Any]:
     name = "github"
     renew = "Ask the person who installed Events Validator to renew the GitHub token"
     if not has_token:
@@ -157,6 +177,10 @@ def evaluate_github(status_code: Optional[int], expires_at: Optional[datetime], 
                        "Ask the person who installed Events Validator to set the GitHub token.")
     if status_code is None:
         return _result(name, UNKNOWN, "GitHub could not be reached.", error or "")
+    if rate_limited:
+        # Too many requests for now: says nothing about the token, so no alarm.
+        return _result(name, UNKNOWN, "GitHub is busy right now.",
+                       "GitHub's request limit was reached; the check runs again in a few minutes.")
     if status_code == 401:
         return _result(name, ERROR, "The connection to GitHub has expired or is invalid.",
                        "GitHub rejected the token. Nobody can create workspaces or save schema changes.",
@@ -199,7 +223,10 @@ def check_github() -> Dict[str, Any]:
     except requests.exceptions.RequestException as e:
         return evaluate_github(None, None, bool(github.GITHUB_TOKEN), error=type(e).__name__)
     expires = parse_token_expiry(r.headers.get("github-authentication-token-expiration"))
-    return evaluate_github(r.status_code, expires, bool(github.GITHUB_TOKEN))
+    # Primary limit: 403/429 with x-ratelimit-remaining 0. Secondary limit: 403/429 with retry-after.
+    rate_limited = r.status_code in (403, 429) and (
+        r.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in {k.lower() for k in r.headers})
+    return evaluate_github(r.status_code, expires, bool(github.GITHUB_TOKEN), rate_limited=rate_limited)
 
 
 # --------------------------------------------------------------------------- sync
@@ -294,13 +321,19 @@ def run_all(force: bool = False) -> Dict[str, Any]:
     key = (os.getenv("VALIDATOR_GATEWAY_HOST"), os.getenv("SCHEMA_REPO_OWNER"), os.getenv("SCHEMA_REPO_NAME"))
     if not force and _cache["key"] == key and time.monotonic() - _cache["at"] < CACHE_SECONDS:
         return _cache["value"]
-    results = []
     checks = (("endpoint", check_endpoint), ("cloud", check_cloud), ("sync", check_sync), ("github", check_github))
-    for name, check in checks:
+
+    def run(item):
+        name, check = item
         try:
-            results.append(check())
+            return check()
         except Exception as e:  # noqa: BLE001 - one broken check must not hide the others
-            results.append(_result(name, UNKNOWN, "This check could not run.", type(e).__name__))
+            return _result(name, UNKNOWN, "This check could not run.", type(e).__name__)
+
+    # In parallel: the page waits for the slowest check, not for the sum of their timeouts. The
+    # checks use no Streamlit session state, so worker threads are fine.
+    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        results = list(pool.map(run, checks))
     # Problems first, worst first. The order of equal states is kept.
     results.sort(key=lambda r: -_SEVERITY.get(r["state"], 0))
     value = {"checked_at": datetime.now(timezone.utc), "overall": worst(results), "results": results}

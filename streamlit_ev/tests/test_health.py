@@ -44,6 +44,18 @@ class EndpointEvaluateTests(unittest.TestCase):
         self.assertEqual(r["state"], health.OK)
         self.assertIn("not checked", r["detail"])
 
+    def test_refused_path_is_an_error_not_a_custom_event_format(self):
+        # e.g. a gateway route that hands the function another path: every real event gets 400 too
+        r = health.evaluate_endpoint(400, {"status": "invalid_request", "message": "Unknown path",
+                                           "dry_run": True, "workspace": None, "wouldLog": 0})
+        self.assertEqual(r["state"], health.ERROR)
+        self.assertIn("refused the endpoint address: Unknown path", r["detail"])
+
+    def test_older_validator_without_dry_run_is_a_warning_not_a_wrong_address(self):
+        r = health.evaluate_endpoint(404, {"status": "schema_not_found", "message": "Schema not found for event: x"})
+        self.assertEqual(r["state"], health.WARN)
+        self.assertIn("older version", r["summary"])
+
     def test_no_answer_is_an_error(self):
         r = health.evaluate_endpoint(None, None, "ConnectTimeout")
         self.assertEqual(r["state"], health.ERROR)
@@ -171,6 +183,11 @@ class GithubEvaluateTests(unittest.TestCase):
         self.assertEqual(r["state"], health.OK)
         self.assertIn("no expiry", r["detail"])
 
+    def test_rate_limit_is_not_reported_as_a_token_problem(self):
+        r = health.evaluate_github(403, None, True, rate_limited=True)
+        self.assertEqual(r["state"], health.UNKNOWN)
+        self.assertIn("busy", r["summary"])
+
     def test_rejected_unreachable_and_missing_token(self):
         self.assertEqual(health.evaluate_github(401, None, True)["state"], health.ERROR)
         self.assertEqual(health.evaluate_github(404, None, True)["state"], health.ERROR)
@@ -191,6 +208,16 @@ class GithubCheckTests(unittest.TestCase):
         self.assertEqual(r["state"], health.OK)
         self.assertIn("valid until Jan 01, 2099", r["detail"])
         self.assertEqual(get.call_args[0][0], "https://api.github.com/repos/o/r")
+
+    def test_rate_limit_headers_are_recognised(self):
+        from helpers import github
+        cases = [({"x-ratelimit-remaining": "0"}, health.UNKNOWN), ({"Retry-After": "60"}, health.UNKNOWN),
+                 ({"x-ratelimit-remaining": "4999"}, health.ERROR)]
+        for headers, state in cases:
+            with self.subTest(headers=headers), patch.object(github, "SCHEMA_REPO_OWNER", "o"), \
+                    patch.object(github, "SCHEMA_REPO_NAME", "r"), patch.object(github, "GITHUB_TOKEN", "t"), \
+                    patch.object(health.requests, "get", return_value=resp(403, {}, headers)):
+                self.assertEqual(health.check_github()["state"], state)
 
     def test_gcs_mode_is_skipped(self):
         from helpers import github
@@ -302,6 +329,23 @@ class RunAllTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             health.run_all(force=True)
             self.assertEqual(len(calls), 2)
+
+    def test_checks_run_in_parallel(self):
+        import time as _time
+
+        def slow(name):
+            def check():
+                _time.sleep(0.3)
+                return health._result(name, health.OK, name)
+            return check
+
+        with patch.object(health, "check_endpoint", slow("endpoint")), patch.object(health, "check_cloud", slow("cloud")), \
+                patch.object(health, "check_sync", slow("sync")), patch.object(health, "check_github", slow("github")):
+            started = _time.monotonic()
+            out = health.run_all(force=True)
+            elapsed = _time.monotonic() - started
+        self.assertLess(elapsed, 0.9)  # in sequence it would take 1.2 s
+        self.assertEqual(len(out["results"]), 4)
 
     def test_skipped_checks_do_not_make_overall_worse_than_ok(self):
         self.assertEqual(health.worst([health._result("a", health.SKIPPED, ""),

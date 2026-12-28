@@ -33,6 +33,8 @@ def workspace_condition(workspace: str):
 
 
 # `workspace` is an argument (not read inside) so it is part of the cache key.
+# A failed query RAISES instead of returning an empty frame: st.cache_data does not cache exceptions,
+# so an error is not served from the cache for the next 5 minutes. `load_data` turns it into a message.
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_data(start_date, end_date, workspace: str) -> pl.DataFrame:
     client = get_bq_client()
@@ -68,15 +70,25 @@ def fetch_data(start_date, end_date, workspace: str) -> pl.DataFrame:
         ]
     )
     
+    # Fetch data as Arrow table and convert to Polars DataFrame
+    arrow_table = client.query(query, job_config=job_config).to_arrow()
+    df = pl.from_arrow(arrow_table)
+    if isinstance(df, pl.Series):
+        return df.to_frame()
+    return df
+
+
+def load_data(start_date, end_date, workspace: str) -> pl.DataFrame:
+    """`fetch_data` with errors shown on the page instead of raised (and never cached)."""
     try:
-        # Fetch data as Arrow table and convert to Polars DataFrame
-        arrow_table = client.query(query, job_config=job_config).to_arrow()
-        df = pl.from_arrow(arrow_table)
-        if isinstance(df, pl.Series):
-             return df.to_frame()
-        return df
-    except Exception as e:
-        st.error(f"Error fetching data from BigQuery: {e}")
+        return fetch_data(start_date, end_date, workspace)
+    except Exception as e:  # noqa: BLE001 - any BigQuery error becomes a message
+        if "Unrecognized name: workspace" in str(e):
+            # The UI is newer than the table: the update adds the column (table before function).
+            st.error("The report table has no `workspace` column yet, so results cannot be split by "
+                     "workspace. Ask your technical contact to finish updating Events Validator.")
+        else:
+            st.error(f"Error fetching data from BigQuery: {e}")
         return pl.DataFrame()
 
 def compute_parameter_performance(df: pl.DataFrame) -> pl.DataFrame:
@@ -272,7 +284,7 @@ def render_validation_report():
 
     # Fetch Data
     with st.spinner("Fetching data..."):
-        df = fetch_data(start_date, end_date, workspace)
+        df = load_data(start_date, end_date, workspace)
 
     if not df.is_empty():
         # Get unique event names for filter
