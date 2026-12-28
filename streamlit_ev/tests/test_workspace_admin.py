@@ -61,7 +61,7 @@ class FakeGitHub:
 
     def request(self, method, url, headers=None, timeout=None, params=None, json=None):
         path = url[len(API):]
-        self.calls.append((method, path, json))
+        self.calls.append((method, path, json, params))
         for (m, prefix), status in self.fail.items():
             if m == method and path.startswith(prefix):
                 return FakeResponse(status, {"message": f"forced {status}"})
@@ -72,6 +72,8 @@ class FakeGitHub:
             return FakeResponse(200, {"tree": {"sha": self.commits[path.split("/")[-1]]["tree"]}})
         if method == "GET" and path.startswith("git/trees/"):
             tree = self.trees[path.split("/")[-1]]
+            if not (params or {}).get("recursive"):
+                tree = {p: s for p, s in tree.items() if "/" not in p}  # top level only
             return FakeResponse(200, {"truncated": False, "tree": [
                 {"path": p, "type": "blob", "mode": "100644", "sha": s} for p, s in tree.items()]})
         if method == "GET" and path.startswith("git/blobs/"):
@@ -152,6 +154,12 @@ class GitHubCase(unittest.TestCase):
     def ws_json(self, ref):
         return json.loads(self.gh.files_at(ref)["workspaces.json"])
 
+    def branch(self, action, ws_id):
+        """The one request branch of this kind (names carry a timestamp)."""
+        found = [r for r in self.gh.refs if r.startswith(f"workspace/{action}/{ws_id}/")]
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
 
 class ValidationTests(unittest.TestCase):
     def test_ids(self):
@@ -167,11 +175,16 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNotNone(wa.clean_name(bad)[1])
 
-    def test_branch_names_round_trip(self):
-        self.assertEqual(wa.branch_for("create", "demo-c"), "workspace/create-demo-c")
-        self.assertEqual(wa.parse_branch("workspace/delete-demo-c"), ("delete", "demo-c"))
-        self.assertIsNone(wa.parse_branch("feature/x"))
-        self.assertIsNone(wa.parse_branch("workspace/move-demo-c"))
+    def test_branch_names_are_unique_per_request_and_round_trip(self):
+        from datetime import datetime, timezone
+        at = datetime(2026, 12, 28, 15, 30, 12, tzinfo=timezone.utc)
+        self.assertEqual(wa.branch_for("create", "demo-c", at), "workspace/create/demo-c/20261228-153012")
+        self.assertEqual(wa.parse_branch("workspace/delete/demo-c/20261228-153012"), ("delete", "demo-c"))
+        self.assertEqual(wa.parse_branch("workspace/rename-demo-c"), ("rename", "demo-c"))  # first version
+        for bad in ("feature/x", "workspace/move/demo-c/20261228-153012", "workspace/create/Demo/20261228-153012",
+                    "workspace/create/demo-c/today"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(wa.parse_branch(bad))
 
 
 class CreateGitHubTests(GitHubCase):
@@ -181,22 +194,22 @@ class CreateGitHubTests(GitHubCase):
         self.assertFalse(r["applied"])
         self.assertEqual(r["url"], "https://github.com/o/r/pull/100")
         self.main_unchanged()
-        files = self.gh.files_at("workspace/create-demo-c")
+        files = self.gh.files_at(self.branch("create", "demo-c"))
         self.assertEqual(files["schemas/demo-c/repo.json"], "{}\n")
         self.assertNotIn("schemas/demo-c/purchase.json", files)
-        self.assertEqual(self.ws_json("workspace/create-demo-c"), {
+        self.assertEqual(self.ws_json(self.branch("create", "demo-c")), {
             "workspaces": [{"id": "demo-a", "name": "Demo A", "owner": "team-a"},
                            {"id": "demo-c", "name": "Demo C"}],
             "note": "kept"})
         self.assertEqual(sum(1 for c in self.writes() if c[1] == "git/commits"), 1)
         pr = self.gh.prs[0]
-        self.assertEqual((pr["head"]["ref"], pr["base"]["ref"]), ("workspace/create-demo-c", "main"))
+        self.assertEqual((pr["head"]["ref"], pr["base"]["ref"]), (self.branch("create", "demo-c"), "main"))
         self.assertIn("/eventsValidator/demo-c", pr["body"])
 
     def test_copy_of_default_reuses_blobs_and_skips_other_workspaces(self):
         r = wa.create_workspace("demo-c", "Demo C", copy_default=True)
         self.assertTrue(r["ok"], r["message"])
-        files = self.gh.files_at("workspace/create-demo-c")
+        files = self.gh.files_at(self.branch("create", "demo-c"))
         self.assertEqual(files["schemas/demo-c/purchase.json"], BASE_FILES["schemas/purchase.json"])
         self.assertEqual(files["schemas/demo-c/view_item.json"], BASE_FILES["schemas/view_item.json"])
         self.assertEqual(files["schemas/demo-c/repo.json"], BASE_FILES["schemas/repo.json"])
@@ -224,6 +237,15 @@ class CreateGitHubTests(GitHubCase):
         self.assertFalse(r["ok"])
         self.assertEqual(self.writes(), [])
 
+    def test_only_one_request_waits_at_a_time(self):
+        self.assertTrue(wa.create_workspace("demo-c", "Demo C")["ok"])
+        r = wa.create_workspace("demo-d", "Demo D")
+        self.assertFalse(r["ok"])
+        self.assertIn("Another workspace request (create `demo-c`)", r["message"])
+        self.assertIn("pull/100", r["message"])
+        self.assertIn("Another workspace request", wa.delete_workspace("demo-a", "demo-a")["message"])
+        self.assertEqual(len(self.gh.prs), 1)
+
     def test_second_request_for_the_same_id_is_refused(self):
         self.assertTrue(wa.create_workspace("demo-c", "Demo C")["ok"])
         r = wa.create_workspace("demo-c", "Demo C again")
@@ -247,7 +269,7 @@ class CreateWithoutWorkspacesFileTests(GitHubCase):
 
     def test_creates_the_file(self):
         self.assertTrue(wa.create_workspace("demo-c", "Demo C")["ok"])
-        self.assertEqual(self.ws_json("workspace/create-demo-c"), {"workspaces": [{"id": "demo-c", "name": "Demo C"}]})
+        self.assertEqual(self.ws_json(self.branch("create", "demo-c")), {"workspaces": [{"id": "demo-c", "name": "Demo C"}]})
 
 
 class BrokenWorkspacesFileTests(GitHubCase):
@@ -260,12 +282,20 @@ class BrokenWorkspacesFileTests(GitHubCase):
         self.assertEqual(self.writes(), [])
 
 
-class BranchAlreadyThereTests(GitHubCase):
-    def test_leftover_branch_without_pr_is_reported(self):
-        self.gh.refs["workspace/create-demo-c"] = self.gh.refs["main"]
-        r = wa.create_workspace("demo-c", "Demo C")
+class StaleBranchTests(GitHubCase):
+    def test_branches_of_finished_requests_do_not_block_new_ones(self):
+        # GitHub keeps head branches after a merge or close unless auto-delete is on (the sandbox: off).
+        self.gh.refs["workspace/rename/demo-a/20261201-090000"] = self.gh.refs["main"]
+        self.gh.refs["workspace/rename-demo-a"] = self.gh.refs["main"]  # first-version name
+        r = wa.rename_workspace("demo-a", "Demo A again")
+        self.assertTrue(r["ok"], r["message"])
+
+    def test_same_second_collision_asks_to_retry(self):
+        self.gh.refs["workspace/create/demo-c/20261228-153012"] = self.gh.refs["main"]
+        with patch.object(wa, "branch_for", return_value="workspace/create/demo-c/20261228-153012"):
+            r = wa.create_workspace("demo-c", "Demo C")
         self.assertFalse(r["ok"])
-        self.assertIn("already waiting", r["message"])
+        self.assertIn("Try again", r["message"])
         self.assertEqual(self.gh.prs, [])
 
 
@@ -275,7 +305,7 @@ class PullRequestFailsTests(GitHubCase):
     def test_branch_is_removed_when_the_pr_cannot_be_opened(self):
         r = wa.create_workspace("demo-c", "Demo C")
         self.assertFalse(r["ok"])
-        self.assertNotIn("workspace/create-demo-c", self.gh.refs)
+        self.assertFalse([r for r in self.gh.refs if r.startswith("workspace/")])
         self.main_unchanged()
 
 
@@ -286,6 +316,21 @@ class TokenRejectedTests(GitHubCase):
         r = wa.create_workspace("demo-c", "Demo C")
         self.assertFalse(r["ok"])
         self.assertIn("token", r["message"].lower())
+
+
+class NonObjectErrorBodyTests(GitHubCase):
+    def test_json_null_error_body_gives_a_message_not_an_exception(self):
+        original = self.gh.request
+
+        def null_body(method, url, **kw):
+            if method == "POST" and url.endswith("git/trees"):
+                return FakeResponse(502, None)
+            return original(method, url, **kw)
+
+        with patch.object(wa.requests, "request", side_effect=null_body):
+            r = wa.create_workspace("demo-c", "Demo C")
+        self.assertFalse(r["ok"])
+        self.assertIn("Could not create the workspace: HTTPError", r["message"])
 
 
 class PendingTests(GitHubCase):
@@ -305,7 +350,7 @@ class PendingTests(GitHubCase):
 
     def test_pagination(self):
         self.gh.prs = [{"number": i, "title": "t", "head": {"ref": f"feature/{i}"}, "html_url": "u"} for i in range(100)]
-        self.gh.prs.append({"number": 200, "title": "t", "head": {"ref": "workspace/create-x"}, "html_url": "u"})
+        self.gh.prs.append({"number": 200, "title": "t", "head": {"ref": "workspace/create/x/20261228-120000"}, "html_url": "u"})
         self.assertEqual([p["id"] for p in wa.pending_requests()], ["x"])
 
 
@@ -313,12 +358,15 @@ class RenameTests(GitHubCase):
     def test_only_the_name_changes(self):
         r = wa.rename_workspace("demo-a", " Demo A · web shop ")
         self.assertTrue(r["ok"], r["message"])
-        files = self.gh.files_at("workspace/rename-demo-a")
-        self.assertEqual(self.ws_json("workspace/rename-demo-a"), {
+        ref = self.branch("rename", "demo-a")
+        files = self.gh.files_at(ref)
+        self.assertEqual(self.ws_json(ref), {
             "workspaces": [{"id": "demo-a", "name": "Demo A · web shop", "owner": "team-a"}], "note": "kept"})
         self.assertEqual({k: v for k, v in files.items() if k != "workspaces.json"},
                          {k: v for k, v in BASE_FILES.items() if k != "workspaces.json"})
         self.main_unchanged()
+        tree_reads = [c for c in self.gh.calls if c[0] == "GET" and c[1].startswith("git/trees/")]
+        self.assertEqual([c[3] for c in tree_reads], [None])  # top level only, no recursive listing
 
     def test_refusals(self):
         self.assertIn("cannot be renamed", wa.rename_workspace("default", "X")["message"])
@@ -332,11 +380,14 @@ class DeleteTests(GitHubCase):
     def test_removes_the_whole_folder_and_the_entry(self):
         r = wa.delete_workspace("demo-a", "demo-a")
         self.assertTrue(r["ok"], r["message"])
-        files = self.gh.files_at("workspace/delete-demo-a")
-        self.assertFalse([p for p in files if p.startswith("schemas/demo-a/")])
-        self.assertEqual(self.ws_json("workspace/delete-demo-a"), {"workspaces": [], "note": "kept"})
+        ref = self.branch("delete", "demo-a")
+        files = self.gh.files_at(ref)
+        self.assertFalse([p for p in files if p.startswith("schemas/demo-a/")])  # archive/ too
+        self.assertEqual(self.ws_json(ref), {"workspaces": [], "note": "kept"})
         self.assertEqual(files["schemas/purchase.json"], BASE_FILES["schemas/purchase.json"])
-        self.assertIn("its 2 schemas", self.gh.prs[0]["body"])  # login.json + archive/old.json
+        body = self.gh.prs[0]["body"]
+        self.assertIn("and its 1 schema.", body)  # login.json; archive/old.json is not a schema the validator reads
+        self.assertIn("Merge no other changes to `demo-a`", body)
         self.main_unchanged()
 
     def test_refusals(self):
@@ -406,6 +457,26 @@ class GcsTests(unittest.TestCase):
 
     def test_existing_folder_is_refused(self):
         self.assertIn("already exists", wa.create_workspace("demo-a", "")["message"])
+
+    def test_failed_copy_leaves_no_half_built_workspace(self):
+        from helpers import gcp
+        bucket = gcp.get_bucket()
+        calls = {"n": 0}
+
+        def flaky(blob, _bucket, new):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("quota exceeded")
+            self.objects[new] = self.objects[blob.name]
+
+        bucket.copy_blob.side_effect = flaky
+        before = dict(self.objects)
+        r = wa.create_workspace("demo-c", "", copy_default=True)
+        self.assertFalse(r["ok"])
+        self.assertIn("quota exceeded", r["message"])
+        self.assertEqual(self.objects, before)  # the one file copied before the failure is gone again
+        bucket.copy_blob.side_effect = lambda b, _b, new: self.objects.__setitem__(new, self.objects[b.name])
+        self.assertTrue(wa.create_workspace("demo-c", "", copy_default=True)["ok"])  # a retry works
 
     def test_delete_removes_every_object_of_the_folder_only(self):
         r = wa.delete_workspace("demo-a", "demo-a")

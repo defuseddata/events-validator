@@ -2,8 +2,13 @@
 Create, rename and delete workspaces. There is no UI here; the Admin page calls these functions.
 
 GitHub mode: nothing is written to the default branch. Each operation is ONE commit on a new
-branch `workspace/<action>-<id>` plus a pull request. A person approves it by merging, and then
-the sync workflow publishes it (including the cleanup of a deleted workspace in the bucket).
+branch `workspace/<action>/<id>/<UTC timestamp>` plus a pull request. A person approves it by
+merging, and then the sync workflow publishes it (including the cleanup of a deleted workspace in
+the bucket).
+- The branch name is unique per request. Merged or closed request branches stay unless the repository
+  deletes head branches automatically, and a fixed name would block every later request of the same kind.
+- Only one workspace request can wait at a time. Each one rewrites `workspaces.json`, so two waiting
+  requests would conflict on merge, and fixing that JSON by hand in GitHub can break the list for everyone.
 - create: `schemas/<id>/repo.json` = {} (git keeps no empty folders, so this file is what makes the
   folder exist), optionally a copy of every default schema, and an entry in `workspaces.json`.
 - rename: only the `name` in `workspaces.json`. The id never changes, because it is the endpoint path.
@@ -27,11 +32,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from helpers.workspace import DEFAULT_WORKSPACE, MAX_LABEL_LENGTH, WORKSPACE_PATTERN, join_path
+from datetime import datetime, timezone
+
+from helpers.workspace import (DEFAULT_WORKSPACE, MAX_LABEL_LENGTH, WORKSPACE_PATTERN, join_path,
+                               workspace_entries)
 
 BRANCH_PREFIX = "workspace/"
 ACTIONS = ("create", "rename", "delete")
-_BRANCH_RE = re.compile(r"workspace/(create|rename|delete)-([a-z0-9][a-z0-9_-]{0,62})")
+_ACTIONS_RE = "|".join(ACTIONS)
+# Current form `workspace/<action>/<id>/<stamp>`; the first form `workspace/<action>-<id>` is still
+# recognised so that a request opened by the first version is not missed.
+_BRANCH_RE = re.compile(rf"{BRANCH_PREFIX}({_ACTIONS_RE})/({WORKSPACE_PATTERN.pattern})/(\d{{8}}-\d{{6}})")
+_LEGACY_BRANCH_RE = re.compile(rf"{BRANCH_PREFIX}({_ACTIONS_RE})-({WORKSPACE_PATTERN.pattern})")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -65,13 +77,14 @@ def clean_name(name: Any) -> Tuple[Optional[str], Optional[str]]:
     return name, None
 
 
-def branch_for(action: str, ws_id: str) -> str:
-    return f"{BRANCH_PREFIX}{action}-{ws_id}"
+def branch_for(action: str, ws_id: str, now: Optional[datetime] = None) -> str:
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
+    return f"{BRANCH_PREFIX}{action}/{ws_id}/{stamp}"
 
 
 def parse_branch(ref: str) -> Optional[Tuple[str, str]]:
     """('create'|'rename'|'delete', id) for a workspace request branch, else None."""
-    m = _BRANCH_RE.fullmatch(ref or "")
+    m = _BRANCH_RE.fullmatch(ref or "") or _LEGACY_BRANCH_RE.fullmatch(ref or "")
     return (m.group(1), m.group(2)) if m else None
 
 
@@ -102,9 +115,10 @@ def _error(e: Exception, doing: str) -> Dict[str, Any]:
     resp = getattr(e, "response", None)
     if resp is not None:
         try:
-            detail = resp.json().get("message", "")
+            body = resp.json()
         except ValueError:
-            detail = ""
+            body = None
+        detail = str(body.get("message", "")) if isinstance(body, dict) else ""
     # Never str(e) here: request errors can echo URLs. GitHub uses a header token, but stay strict.
     return _done(False, f"Could not {doing}: {hint or detail or type(e).__name__}.")
 
@@ -117,12 +131,17 @@ def _default_folder() -> str:
     return _gh().SCHEMA_REPO_PATH or ""
 
 
-def _snapshot(base: str) -> Dict[str, Any]:
-    """Head commit, its full file tree and the parsed workspaces.json of `base`."""
+def _snapshot(base: str, all_files: bool = True) -> Dict[str, Any]:
+    """Head commit, its file tree and the parsed workspaces.json of `base`.
+
+    all_files=False reads only the top level, which is enough to change workspaces.json (rename)
+    and works on repositories too large for one recursive listing.
+    """
     head = _call("GET", f"git/ref/heads/{base}").json()["object"]["sha"]
     commit = _call("GET", f"git/commits/{head}").json()
-    tree = _call("GET", f"git/trees/{commit['tree']['sha']}", params={"recursive": "1"}).json()
-    if tree.get("truncated"):
+    params = {"recursive": "1"} if all_files else None
+    tree = _call("GET", f"git/trees/{commit['tree']['sha']}", params=params).json()
+    if all_files and tree.get("truncated"):
         raise RuntimeError("the repository is too large to read in one request")
     files = {e["path"]: e for e in tree.get("tree", []) if e.get("type") == "blob"}
     ws_file = None
@@ -134,15 +153,9 @@ def _snapshot(base: str) -> Dict[str, Any]:
 
 
 def _entries(ws_file: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The raw entry list of workspaces.json (kept as is, unknown keys included)."""
-    if ws_file is None:
-        return []
-    entries = ws_file.get("workspaces") if isinstance(ws_file, dict) else None
-    if not isinstance(entries, list):
-        from helpers.workspace import WorkspaceListError
-        raise WorkspaceListError(
-            'workspaces.json has an unexpected shape: expected {"workspaces": [{"id": ..., "name": ...}]}')
-    return entries
+    """The raw entry list of workspaces.json (kept as is, unknown keys included). Same shape rule
+    as the reader (`workspace_entries`), so the list and the admin never disagree."""
+    return workspace_entries(ws_file)
 
 
 def _json_text(data: Any) -> str:
@@ -184,7 +197,8 @@ def _open_request(action: str, ws_id: str, changes: List[Dict[str, Any]], snap: 
         _call("POST", "git/refs", json={"ref": f"refs/heads/{branch}", "sha": commit})
     except requests.exceptions.HTTPError as e:
         if getattr(e.response, "status_code", None) == 422:
-            return _done(False, "A request for this workspace is already waiting for approval.")
+            # Branch names carry a timestamp, so this is a second click within the same second.
+            return _done(False, "The request could not be sent. Try again in a moment.")
         raise
     try:
         pr = _call("POST", "pulls", json={"title": title, "body": body, "head": branch,
@@ -201,9 +215,15 @@ def _open_request(action: str, ws_id: str, changes: List[Dict[str, Any]], snap: 
 
 
 def _blocked_by_pending(ws_id: str) -> Optional[str]:
-    for req in pending_requests():
+    """Why a new request cannot be sent while another one waits, or None (one request at a time)."""
+    pending = pending_requests()
+    for req in pending:
         if req["id"] == ws_id:
             return f"A request for `{ws_id}` is already waiting for approval: {req['url']}"
+    if pending:
+        req = pending[0]
+        return (f"Another workspace request ({req['action']} `{req['id']}`) is waiting for approval: "
+                f"{req['url']}. Approve or close it first.")
     return None
 
 
@@ -246,7 +266,7 @@ def _github_create(ws_id: str, name: str, copy_default: bool) -> Dict[str, Any]:
 
 def _github_rename(ws_id: str, name: str) -> Dict[str, Any]:
     gh = _gh()
-    snap = _snapshot(gh.DEFAULT_BRANCH)
+    snap = _snapshot(gh.DEFAULT_BRANCH, all_files=False)
     entries = _entries(snap["workspaces_file"])
     idx = next((i for i, e in enumerate(entries) if isinstance(e, dict) and e.get("id") == ws_id), None)
     if idx is None:
@@ -284,10 +304,14 @@ def _github_delete(ws_id: str) -> Dict[str, Any]:
         kept = [e for e in entries if not (isinstance(e, dict) and e.get("id") == ws_id)]
         changes.append({"path": gh.WORKSPACES_FILE, "mode": "100644", "type": "blob",
                         "content": _workspaces_file_content(snap["workspaces_file"], kept)})
-    schemas = sum(1 for p in files if not p.endswith("/repo.json"))
-    body = (f"Deletes the workspace `{ws_id}` and its {schemas} schemas.\n\n"
+    # What the validator uses: JSON files directly in the folder, the registry excluded.
+    schemas = sum(1 for p in files if p.endswith(".json") and "/" not in p[len(folder) + 1:]
+                  and not p.endswith("/repo.json"))
+    body = (f"Deletes the workspace `{ws_id}` and its {schemas} schema{'' if schemas == 1 else 's'}.\n\n"
             f"After approval, events sent to `/eventsValidator/{ws_id}` are rejected and the sync removes "
             f"the workspace from the validator. Its past results stay in the Validation Report data.\n\n"
+            f"**Merge no other changes to `{ws_id}` before this request:** it deletes the files that existed "
+            f"when it was sent, so a schema added later would stay behind without a workspace.\n\n"
             f"Requested from the Events Validator Admin page.")
     return _open_request("delete", ws_id, changes, snap, f"Delete workspace {ws_id}", body)
 
@@ -307,15 +331,29 @@ def _gcs_create(ws_id: str, copy_default: bool) -> Dict[str, Any]:
     if ws_id in gcp.listWorkspaceFolders():
         return _done(False, f"A workspace `{ws_id}` already exists.")
     bucket = _bucket()
+    written: List[str] = []
     copied = 0
-    if copy_default:
-        for blob in bucket.list_blobs(delimiter="/"):  # bucket root = default
-            if blob.name.endswith(".json") and "/" not in blob.name:
-                bucket.copy_blob(blob, bucket, f"{ws_id}/{blob.name}")
-                copied += 1
-    repo_blob = bucket.blob(f"{ws_id}/{gcp.repo_file_name}")
-    if not repo_blob.exists():
-        repo_blob.upload_from_string("{}", content_type="application/json")
+    try:
+        if copy_default:
+            for blob in bucket.list_blobs(delimiter="/"):  # bucket root = default
+                if blob.name.endswith(".json") and "/" not in blob.name:
+                    target = f"{ws_id}/{blob.name}"
+                    bucket.copy_blob(blob, bucket, target)
+                    written.append(target)
+                    copied += 1
+        repo_name = f"{ws_id}/{gcp.repo_file_name}"
+        repo_blob = bucket.blob(repo_name)
+        if not repo_blob.exists():  # already there when the copy brought default's registry
+            repo_blob.upload_from_string("{}", content_type="application/json")
+            written.append(repo_name)
+    except Exception:
+        # No half-built workspace: it would look live and block a retry ("already exists").
+        for name in written:
+            try:
+                bucket.blob(name).delete()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
     start = f" with a copy of {copied} files of `default`" if copy_default else ""
     return _done(True, f"Workspace `{ws_id}` created{start}.", applied=True)
 

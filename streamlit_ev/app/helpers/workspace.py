@@ -117,6 +117,24 @@ def join_path(base: str, name: str, workspace: Optional[str] = None) -> str:
     return "/".join(parts)
 
 
+def workspace_entries(data) -> list:
+    """The raw entry list of a parsed `workspaces.json` ([] when the file is missing, i.e. None).
+
+    One shape rule for the reader (`parse_workspaces`) and the admin writer (`workspace_admin`):
+    a file that exists but has another shape (a bare list, a misspelled key) is broken, not
+    "no workspaces", so it raises WorkspaceListError.
+    """
+    if data is None:
+        return []
+    entries = data.get("workspaces") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        # Offering only default here would send edits meant for another workspace into default.
+        raise WorkspaceListError(
+            'workspaces.json has an unexpected shape: expected {"workspaces": [{"id": ..., "name": ...}]}'
+        )
+    return entries
+
+
 def parse_workspaces(data) -> list:
     """Turn the content of `workspaces.json` into the list of workspaces to offer.
 
@@ -128,15 +146,7 @@ def parse_workspaces(data) -> list:
     Returns: [{"id": ..., "name": ...}, ...]
     """
     result = [{"id": DEFAULT_WORKSPACE, "name": DEFAULT_WORKSPACE}]
-    if data is None:
-        return result
-    entries = data.get("workspaces") if isinstance(data, dict) else None
-    if not isinstance(entries, list):
-        # A file that exists but has another shape (a bare list, a misspelled key) is broken, not
-        # "no workspaces": offering only default would send edits meant elsewhere into default.
-        raise WorkspaceListError(
-            'workspaces.json has an unexpected shape: expected {"workspaces": [{"id": ..., "name": ...}]}'
-        )
+    entries = workspace_entries(data)
     seen = {DEFAULT_WORKSPACE}
     for entry in entries:
         ws_id = entry.get("id") if isinstance(entry, dict) else None
