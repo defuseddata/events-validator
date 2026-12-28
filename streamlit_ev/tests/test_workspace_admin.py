@@ -101,14 +101,19 @@ class FakeGitHub:
             self.refs.pop(path[len("git/refs/heads/"):], None)
             return FakeResponse(204, {})
         if method == "POST" and path == "pulls":
-            pr = {"number": 100 + len(self.prs), "title": json["title"], "body": json["body"],
+            pr = {"number": 100 + len(self.prs), "state": "open", "title": json["title"], "body": json["body"],
                   "head": {"ref": json["head"]}, "base": {"ref": json["base"]},
                   "html_url": f"https://github.com/o/r/pull/{100 + len(self.prs)}"}
             self.prs.append(pr)
             return FakeResponse(201, pr)
+        if method == "PATCH" and path.startswith("pulls/"):
+            pr = next(p for p in self.prs if p["number"] == int(path.split("/")[1]))
+            pr.update(json)
+            return FakeResponse(200, pr)
         if method == "GET" and path == "pulls":
             page = int(params.get("page", 1))
-            return FakeResponse(200, self.prs[(page - 1) * 100: page * 100])
+            open_prs = [p for p in self.prs if p.get("state", "open") == "open"]
+            return FakeResponse(200, open_prs[(page - 1) * 100: page * 100])
         raise AssertionError(f"unexpected call {method} {path}")
 
 
@@ -253,6 +258,43 @@ class CreateGitHubTests(GitHubCase):
         self.assertIn("already waiting", r["message"])
         self.assertIn("pull/100", r["message"])
         self.assertEqual(len(self.gh.prs), 1)
+
+
+class CopyWithoutDefaultRegistryTests(GitHubCase):
+    files = {k: v for k, v in BASE_FILES.items() if k != "schemas/repo.json"}
+
+    def test_copy_adds_an_empty_registry_when_default_has_none(self):
+        self.assertTrue(wa.create_workspace("demo-c", "Demo C", copy_default=True)["ok"])
+        files = self.gh.files_at(self.branch("create", "demo-c"))
+        self.assertEqual(files["schemas/demo-c/repo.json"], "{}\n")
+        self.assertIn("schemas/demo-c/purchase.json", files)
+        self.assertIn("a copy of the 2 files", self.gh.prs[0]["body"])
+
+
+class RaceTests(GitHubCase):
+    """Two admins pass the "one request at a time" check in the same moment."""
+
+    def test_the_newer_of_two_racing_requests_is_withdrawn(self):
+        self.gh.prs.append({"number": 50, "state": "open", "title": "Create workspace demo-d",
+                            "head": {"ref": "workspace/create/demo-d/20261228-120000"},
+                            "html_url": "https://github.com/o/r/pull/50"})
+        with patch.object(wa, "_blocked_by_pending", return_value=None):  # both passed the check
+            r = wa.create_workspace("demo-c", "Demo C")
+        self.assertFalse(r["ok"])
+        self.assertIn("same moment", r["message"])
+        self.assertIn("pull/50", r["message"])
+        mine = next(p for p in self.gh.prs if p["number"] != 50)
+        self.assertEqual(mine["state"], "closed")
+        self.assertFalse([b for b in self.gh.refs if b.startswith("workspace/create/demo-c/")])
+        self.main_unchanged()
+
+    def test_the_older_one_stays(self):
+        self.gh.prs.append({"number": 999, "state": "open", "title": "Create workspace demo-d",
+                            "head": {"ref": "workspace/create/demo-d/20261228-120000"},
+                            "html_url": "https://github.com/o/r/pull/999"})
+        with patch.object(wa, "_blocked_by_pending", return_value=None):
+            r = wa.create_workspace("demo-c", "Demo C")
+        self.assertTrue(r["ok"], r["message"])
 
 
 class CreateFolderWithoutEntryTests(GitHubCase):
@@ -482,6 +524,45 @@ class GcsTests(unittest.TestCase):
         r = wa.delete_workspace("demo-a", "demo-a")
         self.assertTrue(r["ok"] and r["applied"])
         self.assertEqual(sorted(self.objects), ["notes.txt", "purchase.json", "repo.json"])
+
+    def test_delete_removes_the_registry_last(self):
+        order = []
+        from helpers import gcp
+        bucket = gcp.get_bucket()
+        original = bucket.list_blobs.side_effect
+
+        def listing(prefix=None, delimiter=None):
+            blobs = original(prefix=prefix, delimiter=delimiter)
+            for b in blobs:
+                b.delete.side_effect = (lambda name: (lambda: (order.append(name), self.objects.pop(name))))(b.name)
+            return sorted(blobs, key=lambda b: b.name, reverse=True)  # repo.json listed first
+
+        bucket.list_blobs.side_effect = listing
+        self.assertTrue(wa.delete_workspace("demo-a", "demo-a")["ok"])
+        self.assertEqual(order[-1], "demo-a/repo.json")
+
+    def test_delete_stopped_halfway_says_how_far_and_can_be_finished(self):
+        from helpers import gcp
+        bucket = gcp.get_bucket()
+        original = bucket.list_blobs.side_effect
+        state = {"fail": True}
+
+        def listing(prefix=None, delimiter=None):
+            blobs = original(prefix=prefix, delimiter=delimiter)
+            for b in blobs:
+                if b.name == "demo-a/repo.json" and state["fail"]:
+                    b.delete.side_effect = RuntimeError("503 backend error")
+            return blobs
+
+        bucket.list_blobs.side_effect = listing
+        r = wa.delete_workspace("demo-a", "demo-a")
+        self.assertFalse(r["ok"])
+        self.assertIn("Deleted 1 of 2 files", r["message"])
+        self.assertIn("Run the delete again", r["message"])
+        self.assertIn("demo-a/repo.json", self.objects)  # the registry is the one left
+        state["fail"] = False
+        self.assertTrue(wa.delete_workspace("demo-a", "demo-a")["ok"])
+        self.assertFalse([n for n in self.objects if n.startswith("demo-a/")])
 
     def test_delete_unknown_and_rename(self):
         self.assertIn("no workspace", wa.delete_workspace("demo-q", "demo-q")["message"])

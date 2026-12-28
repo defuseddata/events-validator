@@ -152,12 +152,6 @@ def _snapshot(base: str, all_files: bool = True) -> Dict[str, Any]:
     return {"head": head, "tree": commit["tree"]["sha"], "files": files, "workspaces_file": ws_file}
 
 
-def _entries(ws_file: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The raw entry list of workspaces.json (kept as is, unknown keys included). Same shape rule
-    as the reader (`workspace_entries`), so the list and the admin never disagree."""
-    return workspace_entries(ws_file)
-
-
 def _json_text(data: Any) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
@@ -210,8 +204,29 @@ def _open_request(action: str, ws_id: str, changes: List[Dict[str, Any]], snap: 
         except Exception:  # noqa: BLE001
             pass
         raise
+    # "One request at a time" was checked before sending, but two admins can pass that check in the
+    # same moment. Look again: if another request is also waiting, only the oldest pull request stays.
+    try:
+        others = [r for r in pending_requests() if r["number"] != pr.get("number")]
+    except Exception:  # noqa: BLE001 - the request itself was sent fine
+        others = []
+    older = sorted((r for r in others if (r["number"] or 0) < (pr.get("number") or 0)), key=lambda r: r["number"])
+    if older:
+        _withdraw(pr.get("number"), branch)
+        return _done(False, f"Another workspace request was sent at the same moment and is waiting for approval: "
+                            f"{older[0]['url']}. Yours was withdrawn; send it again once that one is approved or closed.")
     return _done(True, "Request sent for approval. The change applies once it is approved in GitHub.",
                  url=pr.get("html_url"))
+
+
+def _withdraw(number: Optional[int], branch: str) -> None:
+    """Close our own pull request unmerged and delete its branch (best effort)."""
+    for method, path, kwargs in (("PATCH", f"pulls/{number}", {"json": {"state": "closed"}}),
+                                 ("DELETE", f"git/refs/heads/{branch}", {})):
+        try:
+            _call(method, path, **kwargs)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _blocked_by_pending(ws_id: str) -> Optional[str]:
@@ -232,7 +247,7 @@ def _blocked_by_pending(ws_id: str) -> Optional[str]:
 def _github_create(ws_id: str, name: str, copy_default: bool) -> Dict[str, Any]:
     gh = _gh()
     snap = _snapshot(gh.DEFAULT_BRANCH)
-    entries = _entries(snap["workspaces_file"])
+    entries = workspace_entries(snap["workspaces_file"])
     folder = _ws_folder(ws_id)
     if any(isinstance(e, dict) and e.get("id") == ws_id for e in entries) or \
             any(p.startswith(folder + "/") for p in snap["files"]):
@@ -241,8 +256,7 @@ def _github_create(ws_id: str, name: str, copy_default: bool) -> Dict[str, Any]:
     if pending:
         return _done(False, pending)
 
-    changes = [{"path": f"{folder}/repo.json", "mode": "100644", "type": "blob", "content": "{}\n"}]
-    copied = 0
+    changes: List[Dict[str, Any]] = []
     if copy_default:
         base = _default_folder()
         prefix = f"{base}/" if base else ""
@@ -251,9 +265,11 @@ def _github_create(ws_id: str, name: str, copy_default: bool) -> Dict[str, Any]:
             if not rest or "/" in rest or not rest.endswith(".json") or path == gh.WORKSPACES_FILE:
                 continue
             # The copy reuses the existing blob (no download), repo.json included.
-            changes = [c for c in changes if c["path"] != f"{folder}/{rest}"]
             changes.append({"path": f"{folder}/{rest}", "mode": "100644", "type": "blob", "sha": entry["sha"]})
-            copied += 1
+    copied = len(changes)
+    if not any(c["path"] == f"{folder}/repo.json" for c in changes):
+        # The registry, and the file that makes the folder exist (git keeps no empty folders).
+        changes.append({"path": f"{folder}/repo.json", "mode": "100644", "type": "blob", "content": "{}\n"})
     entries = entries + [{"id": ws_id, "name": name}]
     changes.append({"path": gh.WORKSPACES_FILE, "mode": "100644", "type": "blob",
                     "content": _workspaces_file_content(snap["workspaces_file"], entries)})
@@ -267,7 +283,7 @@ def _github_create(ws_id: str, name: str, copy_default: bool) -> Dict[str, Any]:
 def _github_rename(ws_id: str, name: str) -> Dict[str, Any]:
     gh = _gh()
     snap = _snapshot(gh.DEFAULT_BRANCH, all_files=False)
-    entries = _entries(snap["workspaces_file"])
+    entries = workspace_entries(snap["workspaces_file"])
     idx = next((i for i, e in enumerate(entries) if isinstance(e, dict) and e.get("id") == ws_id), None)
     if idx is None:
         return _done(False, f"There is no workspace `{ws_id}`.")
@@ -289,7 +305,7 @@ def _github_rename(ws_id: str, name: str) -> Dict[str, Any]:
 def _github_delete(ws_id: str) -> Dict[str, Any]:
     gh = _gh()
     snap = _snapshot(gh.DEFAULT_BRANCH)
-    entries = _entries(snap["workspaces_file"])
+    entries = workspace_entries(snap["workspaces_file"])
     folder = _ws_folder(ws_id)
     files = sorted(p for p in snap["files"] if p.startswith(folder + "/"))
     listed = any(isinstance(e, dict) and e.get("id") == ws_id for e in entries)
@@ -360,11 +376,22 @@ def _gcs_create(ws_id: str, copy_default: bool) -> Dict[str, Any]:
 
 def _gcs_delete(ws_id: str) -> Dict[str, Any]:
     bucket = _bucket()
+    from helpers import gcp
     blobs = list(bucket.list_blobs(prefix=f"{ws_id}/"))
     if not blobs:
         return _done(False, f"There is no workspace `{ws_id}`.")
-    for blob in blobs:
-        blob.delete()
+    # Schemas first, the registry last: if this stops halfway, what is left still has its registry,
+    # and running the delete again finishes the job (the remaining files are still listed).
+    registry = f"{ws_id}/{gcp.repo_file_name}"
+    blobs.sort(key=lambda b: b.name == registry)
+    done = 0
+    try:
+        for blob in blobs:
+            blob.delete()
+            done += 1
+    except Exception as e:  # noqa: BLE001
+        return _done(False, f"Deleted {done} of {len(blobs)} files of `{ws_id}`, then it failed ({e}). "
+                            f"Run the delete again to finish.")
     return _done(True, f"Workspace `{ws_id}` deleted ({len(blobs)} files).", applied=True)
 
 
