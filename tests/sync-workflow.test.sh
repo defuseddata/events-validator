@@ -186,6 +186,52 @@ fresh; obj 'Bad Name/repo.json'
 run false 'schemas/Bad Name/repo.json'
 check "kept" 'has "Bad Name/repo.json"'
 
+# --- "Check workspaces.json" (validate job) and the pull_request trigger ---------------------------
+ruby -ryaml -e '
+  wf = YAML.load_file(ARGV[0])
+  step = wf["jobs"]["validate"]["steps"].find { |s| s["name"] == "Check workspaces.json" }
+  abort "step not found" unless step
+  print step["run"]
+' "$TEMPLATE" > "$T/ws-step.sh" || exit 1
+# run_ws <content | -> : run the step in a checkout whose root holds that workspaces.json (- = no file)
+run_ws() {
+  local dir; dir="$(mktemp -d "$T/ws.XXXXXX")"
+  [ "$1" = "-" ] || printf '%s' "$1" > "$dir/workspaces.json"
+  OUT="$(cd "$dir" && bash -eo pipefail "$T/ws-step.sh" 2>&1)"; RC=$?
+}
+
+echo "a rename request (workspaces.json only) triggers the checks on pull requests"
+check "workspaces.json is a pull_request path" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit((wf[true] || wf[\"on\"])[\"pull_request\"][\"paths\"].include?(\"workspaces.json\"))' \"$TEMPLATE\""
+
+echo "workspaces.json: a valid file passes"
+run_ws '{"workspaces": [{"id": "demo-a", "name": "Demo A"}, {"id": "team_b"}], "note": "x"}'
+check "exit 0" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "2 workspace(s), 0 problem(s)"'
+
+echo "workspaces.json: no file passes (default only)"
+run_ws -
+check "exit 0" '[ $RC -eq 0 ]'
+
+echo "workspaces.json: a hand-fixed merge conflict fails"
+run_ws '{"workspaces": [
+<<<<<<< HEAD
+{"id": "demo-c", "name": "Demo C"}
+=======
+{"id": "demo-d", "name": "Demo D"}
+>>>>>>> workspace/create/demo-d/20261228-120000
+]}'
+check "fails with not valid JSON" '[ $RC -ne 0 ] && echo "$OUT" | grep -q "::error file=workspaces.json::not valid JSON"'
+
+echo "workspaces.json: wrong shapes and bad entries fail, each reported"
+run_ws '[{"id": "demo-a"}]'
+check "a bare list fails" '[ $RC -ne 0 ] && echo "$OUT" | grep -q "expected {"'
+run_ws '{"workspaces": [{"id": "Demo"}, {"id": "default"}, {"id": "a"}, {"id": "a"}, "x", {"id": "b", "name": "  "}]}'
+check "fails" '[ $RC -ne 0 ]'
+check "uppercase id reported" 'echo "$OUT" | grep -q "entry 1: invalid workspace id \"Demo\""'
+check "default reported" 'echo "$OUT" | grep -q "entry 2: invalid workspace id \"default\""'
+check "duplicate reported" 'echo "$OUT" | grep -q "entry 4: workspace id a is listed twice"'
+check "non-object reported" 'echo "$OUT" | grep -q "entry 5 is not an object"'
+check "empty name reported" 'echo "$OUT" | grep -q "entry 6: the name must be non-empty text"'
+
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

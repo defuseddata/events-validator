@@ -11,6 +11,9 @@ on:
       - main
     paths:
       - 'schemas/**'
+      # The UI's workspace list. A rename request changes only this file, and without this path the
+      # "Validate Schemas" check (required when branch protection is on) would never run on it.
+      - 'workspaces.json'
   workflow_dispatch:
     inputs:
       force_sync:
@@ -57,6 +60,49 @@ jobs:
             fi
           done
           exit $status
+
+      - name: Check workspaces.json
+        run: |
+          # The UI's list of workspaces, at the repository root (never synced). A broken file hides every
+          # workspace from the UI, so a change that breaks it fails here, for example a merge conflict
+          # fixed by hand. The rules match the UI and the validator: lowercase letters, digits, '-' and
+          # '_', at most 63 characters, no "default" (it always exists), each id once.
+          [ -f workspaces.json ] || { echo "No workspaces.json: only the default workspace."; exit 0; }
+          python3 - <<'PY'
+          import json, re, sys
+          ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+          def fail(msg):
+              print(f"::error file=workspaces.json::{msg}")
+          try:
+              with open("workspaces.json", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception as e:  # bad JSON, bad UTF-8
+              fail(f"not valid JSON ({type(e).__name__}: {str(e)[:120]})")
+              sys.exit(1)
+          entries = data.get("workspaces") if isinstance(data, dict) else None
+          if not isinstance(entries, list):
+              fail('expected {"workspaces": [{"id": ..., "name": ...}]}')
+              sys.exit(1)
+          errors, seen = [], set()
+          for n, entry in enumerate(entries, 1):
+              if not isinstance(entry, dict):
+                  errors.append(f"entry {n} is not an object")
+                  continue
+              ws = entry.get("id")
+              if not isinstance(ws, str) or ws == "default" or not ID.fullmatch(ws):
+                  errors.append(f"entry {n}: invalid workspace id {json.dumps(ws)[:80]}")
+              elif ws in seen:
+                  errors.append(f"entry {n}: workspace id {ws} is listed twice")
+              else:
+                  seen.add(ws)
+              name = entry.get("name")
+              if name is not None and (not isinstance(name, str) or not name.strip()):
+                  errors.append(f"entry {n}: the name must be non-empty text")
+          for msg in errors:
+              fail(msg)
+          print(f"workspaces.json: {len(seen)} workspace(s), {len(errors)} problem(s)")
+          sys.exit(1 if errors else 0)
+          PY
 
       - name: Flag files in nested folders
         run: |
