@@ -8,7 +8,7 @@
 # With --apply, after confirmation:
 #   1. backups: a BigQuery snapshot of the log table (expires after 7 days) and a private local copy
 #      of the tfvars files and Terraform states in backups/<time>/. Old copies are removed only after
-#      a fully successful run, and only when they are older than 30 days and not among the 3 newest,
+#      a fully successful run, and only when they are older than 7 days and not among the 3 newest,
 #      so the copy taken before the first change of an upgrade survives any number of re-runs;
 #   2. the saved Terraform plan is applied (log table, function, gateway; only -target, never a
 #      full apply). Terraform updates the table before the function, because the function refers
@@ -45,7 +45,7 @@ SNAPSHOT_TTL=604800 # 7 days
 UI_SERVICE="event-validator-ui"
 FUNCTION="eventvalidatorfunction"
 CLUSTERING="workspace,event_name,field"
-BACKUP_MAX_AGE_DAYS=30
+BACKUP_MAX_AGE_DAYS=7
 # A new gateway configuration can take up to 15 minutes to reach every region (install.sh says so too).
 GATEWAY_WAIT="${EV_GATEWAY_WAIT:-900}"
 GATEWAY_INTERVAL="${EV_GATEWAY_INTERVAL:-30}"

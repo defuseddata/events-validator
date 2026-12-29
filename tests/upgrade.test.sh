@@ -450,6 +450,11 @@ check "a failed run removes no copy" '[ "$(ls -1 "$T/root/backups" | grep -c -E 
 reset; for i in 1 2 3 4; do mkdir -p "$T/root/backups/$(date -u -v-${i}d +%Y%m%d-%H%M%S 2>/dev/null || date -u -d "$i days ago" +%Y%m%d-%H%M%S)"; done
 run --apply --yes
 check "recent copies stay even beyond 3 (all 5 kept)" '[ $RC -eq 0 ] && [ "$(ls -1 "$T/root/backups" | grep -c -E "^[0-9]{8}-[0-9]{6}$")" -eq 5 ]'
+ago() { date -u -v-"$1"d +%Y%m%d-%H%M%S 2>/dev/null || date -u -d "$1 days ago" +%Y%m%d-%H%M%S; }
+D1="$(ago 1)"; D2="$(ago 2)"; D3="$(ago 3)"; D10="$(ago 10)"
+reset; for d in "$D1" "$D2" "$D3" "$D10"; do mkdir -p "$T/root/backups/$d"; done
+run --apply --yes
+check "beyond the 3 newest, a copy older than 7 days goes, newer ones stay" '[ $RC -eq 0 ] && [ ! -d "$T/root/backups/$D10" ] && [ -d "$T/root/backups/$D3" ] && [ "$(ls -1 "$T/root/backups" | grep -c -E "^[0-9]{8}-[0-9]{6}$")" -eq 4 ]'
 
 echo "review 3: Terraform's key file (credentials_file) is used for its checks"
 reset; printf '{"type":"service_account"}\n' > "$T/root/terraform_backend/sa-key.json"
