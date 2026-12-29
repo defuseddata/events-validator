@@ -52,3 +52,5 @@ venv/
 .terraform.lock.hcl
 !*.tfvars.example
 !.env.example
+# upgrade.sh copies of tfvars and Terraform states (tokens, secrets)
+/backups/
