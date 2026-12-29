@@ -45,8 +45,6 @@ def render_branch_selector(
 
     current_idx = branches.index(current) if current in branches else 0
 
-    from helpers.github import DEFAULT_BRANCH
-
     info = get_storage_info()
 
     # One compact row, identical on every page. `compact` is kept only for
@@ -86,11 +84,10 @@ def render_branch_selector(
             ):
                 _show_create_branch_dialog()
     with col_badge:
+        # The environment chip of the context bar says whether this is production, so no
+        # separate "production" badge here.
         label = f"GitHub · {info['owner']}/{info['repo']} @ {current}".replace("]", ")")
-        badges = f":gray-badge[{label}]"
-        if current == DEFAULT_BRANCH:
-            badges += " :orange-badge[:material/lock: production]"
-        st.markdown(badges)
+        st.markdown(f":gray-badge[{label}]")
 
     # Handle branch change
     if new_branch != current:

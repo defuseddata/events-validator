@@ -7,6 +7,7 @@ from repo import render_repo
 from home import render_home
 from export import render_exporter
 from validation_report import render_validation_report
+from helpers.context_bar import render_context_bar
 import time
 from dotenv import load_dotenv
 load_dotenv()
@@ -48,6 +49,9 @@ if selected.lower() != st.session_state.page.lower():
     st.rerun()
 
 try:    
+    if st.session_state.page != "home":
+        render_context_bar()
+
     if st.session_state.page == "builder":
         render_builder()
     elif st.session_state.page == "explorer":

@@ -2,6 +2,7 @@ import streamlit as st
 import json
 
 from helpers.storage import write_repo
+from helpers.draft import mark_builder_clean
 
 # Toggle expanders
 def toggle_expand_schema():
@@ -436,6 +437,7 @@ def readSchemaAndSetState(schema_data):
     st.session_state.event_name = internal[0]["value"]
     st.session_state.loaded_schema_name = internal[0]["value"]
     st.session_state.schema_version = internal[1]["value"]
+    mark_builder_clean()
     st.session_state.toast_message = "Schema loaded into builder."
     st.session_state.page = "builder"
 

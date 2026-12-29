@@ -67,6 +67,7 @@ _BUILDER_STATE_KEYS = (
     # Widgets that stay rendered while the workspace is switched from the Builder page itself:
     # their old value would be written back into the cleared keys above.
     "event_name_input", "schema_version_input",
+    "builder_draft_baseline",
     # Leftover result of the previous workspace's save (`upload_status` is initialised to None
     # by app.py, so it is reset rather than deleted).
     "upload_error",

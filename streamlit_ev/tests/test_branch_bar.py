@@ -23,12 +23,13 @@ def _run(branch):
 
 
 class TestBranchBar(unittest.TestCase):
-    def test_production_badge_on_default_branch(self):
+    def test_repo_badge_on_default_branch(self):
+        # "Production" is shown by the environment chip of the context bar, not by the branch bar.
         at = _run("main")
         self.assertEqual([e.value for e in at.exception], [])
         text = " ".join(m.value for m in at.markdown)
         self.assertIn("GitHub · o/r @ main", text)
-        self.assertIn("production", text)
+        self.assertNotIn("production", text)
         self.assertEqual({b.key for b in at.button}, {"t_branch_refresh", "t_branch_create_btn"})
 
     def test_no_production_badge_on_feature_branch(self):

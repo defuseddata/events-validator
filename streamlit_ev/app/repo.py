@@ -13,7 +13,6 @@ from helpers.storage import (
     DEFAULT_BRANCH_BLOCKED_MESSAGE,
     clear_cache,
 )
-from helpers.components import render_branch_selector
 from helpers.helpers import render_field_row, pretty_schema_inline
 from helpers.updater import (
     find_impacted_schemas,
@@ -121,10 +120,6 @@ def render_repo():
     ensure_repo_loaded()
     if "show_new_param_builder" not in st.session_state:
         st.session_state.show_new_param_builder = False
-
-    # Branch selector and storage info
-    if is_github_mode():
-        render_branch_selector(key="repo_branch")
 
     col = st.columns([1, 1])
     with col[0]:

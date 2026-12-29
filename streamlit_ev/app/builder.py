@@ -20,8 +20,8 @@ from helpers.storage import (
     clear_cache,
     list_schemas,
 )
-from helpers.components import render_branch_selector
 from helpers.event_names import event_name_problem, unwritable_schema_file
+from helpers.draft import mark_builder_clean
 
 def values_match(v1, v2, p_type):
     """Numeric-aware equality: '1' and '1.0' match for number fields."""
@@ -718,10 +718,6 @@ def render_array_param(field_id, field):
 def render_builder():
     st.title("Schema Builder")
 
-    # Branch selector for GitHub mode
-    if is_github_mode():
-        render_branch_selector(key="builder_branch")
-
     st.session_state.setdefault("expanded_schema", True)
     st.session_state.setdefault("expanded_schema_builder", True)
 
@@ -816,9 +812,10 @@ def render_builder():
         key="schema_version_input",
     )
 
-    # Always set core fields
-    schema[0] = {"key": "event_name", "type": "string", "value": st.session_state.event_name}
-    schema[1] = {"key": "version", "type": "number", "value": st.session_state.schema_version}
+    # Always set core fields. The description of a loaded schema is kept: rewriting the fields
+    # without it used to drop the event's and the version's description on every save.
+    schema[0] = {**schema.get(0, {}), "key": "event_name", "type": "string", "value": st.session_state.event_name}
+    schema[1] = {**schema.get(1, {}), "key": "version", "type": "number", "value": st.session_state.schema_version}
 
     # PARAMETER PICKER
     st.markdown("---")
@@ -929,6 +926,7 @@ def render_builder():
             if success:
                 st.session_state.upload_status = True
                 st.session_state.loaded_schema_name = event_name
+                mark_builder_clean()
                 # Update repo with schema usage
                 update_repo_with_schema_usage(event_name, data)
                 # Clear cache to refresh explorer

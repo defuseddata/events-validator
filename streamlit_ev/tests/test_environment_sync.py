@@ -109,6 +109,42 @@ class DiffTests(unittest.TestCase):
         self.assertIsNone(self._differs(None, pages=[page, page, page]))
 
 
+class ComparePaginationTests(unittest.TestCase):
+    """The compare file list comes in pages of 100."""
+
+    def _differs(self, pages, workspace="default"):
+        responses = [resp(200, {"files": page}) for page in pages]
+        with patch.object(github, "_get_headers", return_value={}), \
+             patch.object(github, "SCHEMA_REPO_PATH", "schemas"), \
+             patch.object(environment.requests, "get", side_effect=responses) as get:
+            result = environment.branch_differs_from_default("feat", "main", workspace)
+        self.assertEqual([c.kwargs["params"] for c in get.call_args_list],
+                         [{"per_page": 100, "page": n} for n in range(1, len(pages) + 1)])
+        return result
+
+    FULL = [{"filename": f"docs/{i}.md"} for i in range(100)]
+
+    def test_match_on_the_first_page_stops_there(self):
+        self.assertIs(self._differs([[{"filename": "schemas/a.json"}] + self.FULL[1:]]), True)
+
+    def test_full_page_then_short_page_without_a_match(self):
+        self.assertIs(self._differs([self.FULL, [{"filename": "README.md"}]]), False)
+
+    def test_three_full_pages_without_a_match_are_cut_off(self):
+        self.assertIsNone(self._differs([self.FULL] * 3))
+
+    def test_non_200_on_a_later_page(self):
+        responses = [resp(200, {"files": self.FULL}), resp(429, {})]
+        with patch.object(github, "_get_headers", return_value={}), \
+             patch.object(environment.requests, "get", side_effect=responses):
+            self.assertIsNone(environment.branch_differs_from_default("feat", "main", "default"))
+
+    def test_a_file_moved_out_of_the_workspace_matches_by_previous_filename(self):
+        moved = {"filename": "archive/a.json", "previous_filename": "schemas/demo-b/a.json"}
+        self.assertIs(self._differs([[moved]], "demo-b"), True)
+        self.assertIs(self._differs([[moved]]), False)  # not a file of default
+
+
 class EvaluateTests(unittest.TestCase):
     def setUp(self):
         p = patch.object(github, "SCHEMA_REPO_OWNER", "o")

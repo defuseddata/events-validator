@@ -16,7 +16,7 @@ from helpers.storage import (
     DEFAULT_WORKSPACE,
 )
 from helpers.workspace import new_explorer_cache
-from helpers.components import render_branch_selector, render_storage_status, render_commit_history
+from helpers.components import render_storage_status, render_commit_history
 from helpers.helpers import readSchemaAndSetState
 from helpers.updater import check_schema_health, update_schema_full, render_diff_ui, construct_schema_definition, preserve_schema_customization
 import traceback
@@ -42,10 +42,8 @@ def render_explorer():
 
     st.title("Schema Explorer")
 
-    # Branch selector and storage info
-    if is_github_mode():
-        render_branch_selector(key="explorer_branch")
-    else:
+    # Storage info (the branch selector is in the context bar)
+    if not is_github_mode():
         render_storage_status()
 
     # Session-bound Cache Initialization
