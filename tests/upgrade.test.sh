@@ -24,7 +24,9 @@ cat > "$T/fix/state.json" <<'EOF'
    "instances": [{"attributes": {"dataset_id": "event_data_dataset", "table_id": "event_data_table"}}]},
   {"mode": "managed", "type": "google_cloudfunctions2_function", "name": "function", "instances": [{}]},
   {"mode": "managed", "type": "google_storage_bucket", "name": "eventvalidatorfunction_bucket",
-   "instances": [{"attributes": {"name": "fn-source-bucket"}}]}
+   "instances": [{"attributes": {"name": "fn-source-bucket"}}]},
+  {"mode": "managed", "type": "google_service_account", "name": "function_sa",
+   "instances": [{"attributes": {"email": "fn-sa@demo-project.iam.gserviceaccount.com"}}]}
 ]}
 EOF
 cat > "$T/fix/state-ui.json" <<'EOF'
@@ -63,6 +65,19 @@ plan seed-forget "google_storage_bucket_object.initial_schemas[\"add_to_cart.jso
 plan seed-delete "google_storage_bucket_object.initial_schemas[\"add_to_cart.json\"]:delete"
 plan fn-replace "google_cloudfunctions2_function.function:delete,create"
 printf 'not json' > "$T/fix/plan-broken.json"
+# Leftovers of an interrupted apply: the old gateway configuration and function archive are "deposed".
+cat > "$T/fix/plan-deposed.json" <<'EOF'
+{"resource_changes": [
+  {"address": "google_api_gateway_api_config.api_cfg", "deposed": "a1b2c3d4", "change": {"actions": ["delete"]}},
+  {"address": "google_storage_bucket_object.eventvalidatorfunction_object", "deposed": "e5f6a7b8", "change": {"actions": ["delete"]}}
+]}
+EOF
+cat > "$T/fix/plan-deposed-table.json" <<'EOF'
+{"resource_changes": [
+  {"address": "google_bigquery_table.event_validator_data_table", "deposed": "a1b2c3d4", "change": {"actions": ["delete"]}}
+]}
+EOF
+plan cfg-delete "google_api_gateway_api_config.api_cfg:delete"
 
 # --- fakes ----------------------------------------------------------------------------------
 # Every fake logs its arguments to $STUB_LOG ("<tool> <args>"); secrets must never show up there.
@@ -92,7 +107,13 @@ cat > "$T/bin/gcloud" <<'EOF'
 echo "gcloud $*" >> "$STUB_LOG"
 case "$*" in
   "auth print-access-token") [ -z "${STUB_CLI_EXPIRED:-}" ] && echo "CLI-TOKEN-111" || { echo "Reauthentication failed" >&2; exit 1; } ;;
-  "auth application-default print-access-token") [ -z "${STUB_ADC_MISSING:-}" ] && echo "ADC-TOKEN-222" || exit 1 ;;
+  "auth application-default print-access-token")
+    if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
+      echo "KEYFILE $GOOGLE_APPLICATION_CREDENTIALS" >> "$STUB_LOG.keyfile"
+      [ -f "$GOOGLE_APPLICATION_CREDENTIALS" ] && echo "SA-TOKEN-333" || exit 1
+    else
+      [ -z "${STUB_ADC_MISSING:-}" ] && echo "ADC-TOKEN-222" || exit 1
+    fi ;;
   "projects describe "*) echo "${STUB_PROJECT_SEEN:-demo-project}" ;;
   "functions describe "*)
     [ -z "${STUB_FN_MISSING:-}" ] || exit 1
@@ -134,7 +155,7 @@ case "$url" in
     if [ -n "${STUB_RUN_FAIL:-}" ]; then code=403; body='{"error":{"code":403}}'
     elif [ -n "${STUB_RUN_UI:-}" ]; then body='{"items":[{"metadata":{"name":"event-validator-ui"}}]}'
     else body='{"items":[{"metadata":{"name":"something-else"}}]}'; fi ;;
-  https://cloudresourcemanager.googleapis.com/*|https://bigquery.googleapis.com/*)
+  https://cloudresourcemanager.googleapis.com/*|https://bigquery.googleapis.com/*|https://iam.googleapis.com/*)
     if [ -n "${STUB_PERM_ERROR:-}" ]; then body='{"error":{"code":403,"message":"denied"}}'
     else body="$(jq -c --arg deny "${STUB_DENY:-}" '{permissions: [.permissions[] | select(. != $deny)]}' "$data")"; fi ;;
   https://storage.googleapis.com/*)
@@ -146,7 +167,9 @@ case "$url" in
       eventsValidator) ws=default ;;
       eventsValidator/*) ws="${STUB_GW_WS:-${path#eventsValidator/}}" ;;
     esac
-    if [ -n "${STUB_GW_OLD:-}" ]; then body='{"status":"schema_not_found"}'; else body="{\"status\":\"schema_not_found\",\"dry_run\":true,\"workspace\":\"$ws\",\"wouldLog\":0}"; fi ;;
+    n=$(( $(cat "$STUB_LOG.gw" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB_LOG.gw"
+    if [ "$n" -le "${STUB_GW_FAIL_TIMES:-0}" ]; then body='{"code":404,"message":"The current request is not defined by this API."}'
+    elif [ -n "${STUB_GW_OLD:-}" ]; then body='{"status":"schema_not_found"}'; else body="{\"status\":\"schema_not_found\",\"dry_run\":true,\"workspace\":\"$ws\",\"wouldLog\":0}"; fi ;;
   *) echo "fake curl: unexpected $url" >&2; exit 7 ;;
 esac
 if [ -n "$out" ]; then printf '%s' "$body" > "$out"; else printf '%s' "$body"; fi
@@ -157,6 +180,15 @@ cat > "$T/bin/gh" <<'EOF'
 #!/bin/bash
 echo "gh $*" >> "$STUB_LOG"
 echo "GHTOKEN ${GH_TOKEN:-}" >> "$STUB_LOG.token"
+if [ "$*" = "api repos/team-a/event-schemas/pulls?state=open&per_page=100" ]; then
+  [ -z "${STUB_PULLS_FAIL:-}" ] || { echo "gh: Forbidden (HTTP 403)" >&2; exit 1; }
+  if [ -n "${STUB_OPEN_PR:-}" ]; then
+    printf '[{"head":{"ref":"feature/x"},"html_url":"https://example.test/pr/3"},{"head":{"ref":"chore/update-workflows-20261229-101500"},"html_url":"%s"}]' "$STUB_OPEN_PR"
+  else
+    echo '[{"head":{"ref":"feature/x"},"html_url":"https://example.test/pr/3"}]'
+  fi
+  exit 0
+fi
 if [ "$*" = "api -i user" ]; then
   printf 'HTTP/2.0 200 OK\r\n'
   [ -n "${STUB_GH_EXPIRY:-}" ] && printf 'Github-Authentication-Token-Expiration: %s\r\n' "$STUB_GH_EXPIRY"
@@ -207,13 +239,14 @@ EOF
   unset STUB_TF_VERSION STUB_INIT_FAIL STUB_PLAN_FAIL STUB_PLAN_RC STUB_PLAN STUB_APPLY_FAIL STUB_CLI_EXPIRED \
         STUB_ADC_MISSING STUB_PROJECT_SEEN STUB_FN_MISSING STUB_FN_AFTER STUB_BQ_FAIL STUB_TABLE STUB_SNAP_FAIL \
         STUB_RUN_FAIL STUB_RUN_UI STUB_PERM_ERROR STUB_DENY STUB_GW_WS STUB_GW_OLD STUB_GH_EXPIRY STUB_NOT_GIT \
-        STUB_DIRTY STUB_TAG STUB_BRANCH STUB_WF_FAIL STUB_WF_CURRENT STDIN
+        STUB_DIRTY STUB_TAG STUB_BRANCH STUB_WF_FAIL STUB_WF_CURRENT STUB_GW_FAIL_TIMES STUB_OPEN_PR STUB_PULLS_FAIL STDIN
 }
 
 # run <args...>: output in $OUT, exit code in $RC, calls in $T/log.
 run() {
   # STUB_* settings given as `STUB_X=1 run ...` reach the fakes through the environment.
-  OUT="$(env -u GH_TOKEN -u GITHUB_TOKEN PATH="$T/bin:$PATH" STUB_LOG="$T/log" STUB_FIX="$T/fix" \
+  OUT="$(env -u GH_TOKEN -u GITHUB_TOKEN -u GOOGLE_APPLICATION_CREDENTIALS PATH="$T/bin:$PATH" STUB_LOG="$T/log" STUB_FIX="$T/fix" \
+    EV_GATEWAY_WAIT="${EV_GATEWAY_WAIT:-3}" EV_GATEWAY_INTERVAL=1 \
     "$T/root/upgrade.sh" "$@" < "${STDIN:-/dev/null}" 2>&1)"
   RC=$?
   touch "$T/log"
@@ -396,6 +429,80 @@ reset; STUB_BRANCH=feat/x STUB_TAG=v2.0.0 run
 check "release tag: ok" 'echo "$OUT" | grep -q "code version: tag v2.0.0" && ! echo "$OUT" | grep -q "neither a release"'
 reset; STUB_NOT_GIT=1 run
 check "not a git checkout: warning" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "not a git checkout"'
+
+echo "review 1: a workflow pull request that waits for its merge is not opened again"
+reset; STUB_OPEN_PR=https://example.test/pr/7 run --apply --yes
+check "exit 0" '[ $RC -eq 0 ]'
+check "no second pull request" '[ "$(called "^update-workflows --apply")" -eq 0 ]'
+check "the waiting one is reported" 'echo "$OUT" | grep -q "update waiting for its merge: https://example.test/pr/7"'
+reset; printf 'LOG_ACTUAL_VALUES_FLAG = true\n' >> "$T/root/terraform_backend/terraform.tfvars"
+STUB_OPEN_PR=https://example.test/pr/7 STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current run --apply --yes
+check "only the waiting PR left: nothing to upgrade, reminder to merge" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "Nothing to upgrade" && echo "$OUT" | grep -q "Still to do: merge the workflow pull request.*pr/7"'
+reset; STUB_PULLS_FAIL=1 run
+check "open pull requests cannot be listed: stops" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Cannot list the open pull requests"'
+reset; STUB_WF_CURRENT=1 run
+check "workflows up to date: open pull requests are not even listed" '! grep -q "pulls?state=open" "$T/log"'
+
+echo "review 2: re-runs never remove the copy taken before the first change"
+reset; for d in 20200101-000000 20200102-000000 20200103-000000 20200104-000000; do mkdir -p "$T/root/backups/$d"; done
+STUB_APPLY_FAIL=1 run --apply --yes
+check "a failed run removes no copy" '[ "$(ls -1 "$T/root/backups" | grep -c -E "^[0-9]{8}-[0-9]{6}$")" -eq 5 ]'
+reset; for i in 1 2 3 4; do mkdir -p "$T/root/backups/$(date -u -v-${i}d +%Y%m%d-%H%M%S 2>/dev/null || date -u -d "$i days ago" +%Y%m%d-%H%M%S)"; done
+run --apply --yes
+check "recent copies stay even beyond 3 (all 5 kept)" '[ $RC -eq 0 ] && [ "$(ls -1 "$T/root/backups" | grep -c -E "^[0-9]{8}-[0-9]{6}$")" -eq 5 ]'
+
+echo "review 3: Terraform's key file (credentials_file) is used for its checks"
+reset; printf '{"type":"service_account"}\n' > "$T/root/terraform_backend/sa-key.json"
+printf 'credentials_file    = "sa-key.json"\n' >> "$T/root/terraform_backend/terraform.tfvars"
+STUB_ADC_MISSING=1 run
+check "no Application Default Credentials needed" '[ $RC -eq 0 ]'
+check "the key file is found relative to terraform_backend/" 'grep -q "KEYFILE $T/root/terraform_backend/sa-key.json" "$T/log.keyfile"'
+check "Terraform permissions are tested with the key file token" 'grep -B1 "url = \"https://iam.googleapis.com/" "$T/log.curlcfg" | grep -q "Bearer SA-TOKEN-333"'
+check "the gcloud account keeps its own token" 'grep -B1 "url = \"https://bigquery.googleapis.com/" "$T/log.curlcfg" | grep -q "Bearer CLI-TOKEN-111"'
+check "the key file token is never printed or passed as an argument" '! echo "$OUT" | grep -q SA-TOKEN-333 && ! grep -q SA-TOKEN-333 "$T/log"'
+reset; printf '{"type":"service_account"}\n' > "$T/root/terraform_backend/sa-key.json"
+printf 'credentials_file    = "sa-key.json"\n' >> "$T/root/terraform_backend/terraform.tfvars"
+STUB_DENY=cloudfunctions.functions.update run
+check "missing permission is named for the key file" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Terraform (key file sa-key.json): cloudfunctions.functions.update"'
+reset; printf 'credentials_file    = "missing.json"\n' >> "$T/root/terraform_backend/terraform.tfvars"
+run
+check "key file that does not exist: stops" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "credentials_file in .* is missing.json, but there is no such file"'
+reset; printf '# credentials_file = "sa-key.json"\n' >> "$T/root/terraform_backend/terraform.tfvars"
+run
+check "a commented-out credentials_file is ignored (ADC)" '[ $RC -eq 0 ] && [ ! -s "$T/log.keyfile" ]'
+
+echo "review 4: leftovers of an interrupted apply do not block the re-run"
+reset; STUB_PLAN=deposed run
+check "deleting the deposed gateway configuration and archive is allowed" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "NOT ALLOWED" && echo "$OUT" | grep -q "left over from an earlier run"'
+reset; STUB_PLAN=deposed-table run --apply --yes
+check "a deposed table is still blocked" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "NOT ALLOWED" && no_change'
+reset; STUB_PLAN=cfg-delete run --apply --yes
+check "deleting the live gateway configuration is still blocked" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "NOT ALLOWED" && no_change'
+reset; run
+check "deleting old gateway configurations is a checked permission" 'grep "^BODY https://cloudresourcemanager" "$T/log.curlcfg" | grep -q "apigateway.apiconfigs.delete"'
+
+echo "review 5: a re-run with nothing to change still runs the final check"
+reset; printf 'LOG_ACTUAL_VALUES_FLAG = true\n' >> "$T/root/terraform_backend/terraform.tfvars"
+STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_FN_AFTER=FAILED run --apply --yes
+check "function still broken: fails instead of 'nothing to upgrade' success" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "fails the final check"'
+check "and changes nothing" '[ "$(called "^terraform .* apply")" -eq 0 ] && [ "$(called "^bq .* (cp|update) ")" -eq 0 ] && [ ! -d "$T/root/backups" ]'
+reset; printf 'LOG_ACTUAL_VALUES_FLAG = true\n' >> "$T/root/terraform_backend/terraform.tfvars"
+STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 run
+check "healthy and nothing to change: final check passes, exit 0" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "gateway and validator answer on /eventsValidator/upgrade-check"'
+
+echo "review 6: 'act as' is tested on the function's service account"
+reset; run
+check "the test goes to the service account" 'grep -q "url = \"https://iam.googleapis.com/v1/projects/demo-project/serviceAccounts/fn-sa@demo-project.iam.gserviceaccount.com:testIamPermissions\"" "$T/log.curlcfg"'
+check "not to the project" '! grep "^BODY https://cloudresourcemanager" "$T/log.curlcfg" | grep -q "iam.serviceAccounts.actAs"'
+reset; STUB_DENY=iam.serviceAccounts.actAs run
+check "missing there: named" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Application Default Credentials): iam.serviceAccounts.actAs"'
+
+echo "review 7: the final check waits for a new gateway configuration"
+reset; STUB_GW_FAIL_TIMES=2 run --apply --yes
+check "gateway answers after a while: success" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "Upgrade done"'
+check "says it is waiting" 'echo "$OUT" | grep -q "waiting for the gateway"'
+reset; STUB_GW_FAIL_TIMES=100 EV_GATEWAY_WAIT=2 run --apply --yes
+check "never answers: fails after the wait, says it may still be spreading" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "may still be spreading the new configuration"'
 
 echo "bad input"
 reset; run --nonsense

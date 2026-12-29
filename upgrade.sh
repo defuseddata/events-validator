@@ -7,7 +7,9 @@
 #
 # With --apply, after confirmation:
 #   1. backups: a BigQuery snapshot of the log table (expires after 7 days) and a private local copy
-#      of the tfvars files and Terraform states in backups/<time>/ (the 3 newest are kept);
+#      of the tfvars files and Terraform states in backups/<time>/. Old copies are removed only after
+#      a fully successful run, and only when they are older than 30 days and not among the 3 newest,
+#      so the copy taken before the first change of an upgrade survives any number of re-runs;
 #   2. the saved Terraform plan is applied (log table, function, gateway; only -target, never a
 #      full apply). Terraform updates the table before the function, because the function refers
 #      to the table;
@@ -15,7 +17,9 @@
 #      changing them there would recreate the table);
 #   4. GitHub mode: the schema repository workflows are updated through a pull request
 #      (./update-workflows.sh); nothing is written to the default branch;
-#   5. final check: the function is ACTIVE and the gateway answers a dry-run request on both paths.
+#   5. final check: the function is ACTIVE and the gateway answers a dry-run request on both paths
+#      (it waits up to 15 minutes for a new gateway configuration to spread). The final check also
+#      runs when there is nothing left to upgrade, so a re-run after a failed check checks again.
 #
 # The script stops before any change when a check fails, and whenever the plan would delete or
 # recreate the log table, the dataset, a bucket or the API key, or touch anything outside the list
@@ -41,6 +45,10 @@ SNAPSHOT_TTL=604800 # 7 days
 UI_SERVICE="event-validator-ui"
 FUNCTION="eventvalidatorfunction"
 CLUSTERING="workspace,event_name,field"
+BACKUP_MAX_AGE_DAYS=30
+# A new gateway configuration can take up to 15 minutes to reach every region (install.sh says so too).
+GATEWAY_WAIT="${EV_GATEWAY_WAIT:-900}"
+GATEWAY_INTERVAL="${EV_GATEWAY_INTERVAL:-30}"
 
 usage() {
   cat <<'USAGE'
@@ -116,12 +124,25 @@ if [ "$TF_MAJOR" -lt 1 ] || { [ "$TF_MAJOR" -eq 1 ] && [ "$TF_MINOR" -lt 7 ]; };
 fi
 okay "Terraform $TF_VERSION"
 
-# (1) Both Google sessions work: the gcloud CLI (bq, gcloud) and Application Default Credentials
-# (Terraform). A listed account is not enough: its tokens may have expired.
+# (1) Both Google sessions work: the gcloud CLI (bq, gcloud) and the credentials Terraform uses. A
+# listed account is not enough: its tokens may have expired. Terraform uses credentials_file from
+# the tfvars when it is set (the README's service-account setup), otherwise Application Default
+# Credentials; the token for the checks below comes from the same source.
 CLI_TOKEN="$(gcloud auth print-access-token 2>/dev/null || true)"
 [ -n "$CLI_TOKEN" ] || die "The gcloud session is not valid or has expired. Run: gcloud auth login"
-ADC_TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || true)"
-[ -n "$ADC_TOKEN" ] || die "Application Default Credentials (used by Terraform) are missing or expired. Run: gcloud auth application-default login"
+CRED_FILE="$(tfvar credentials_file)"
+if [ -n "$CRED_FILE" ]; then
+  # Terraform runs in terraform_backend/, so a relative path is relative to that directory.
+  case "$CRED_FILE" in /*) CRED_PATH="$CRED_FILE" ;; *) CRED_PATH="$BACKEND/$CRED_FILE" ;; esac
+  [ -f "$CRED_PATH" ] || die "credentials_file in $TFVARS is $CRED_FILE, but there is no such file (relative paths start in terraform_backend/)."
+  TF_TOKEN="$(GOOGLE_APPLICATION_CREDENTIALS="$CRED_PATH" gcloud auth application-default print-access-token 2>/dev/null || true)"
+  [ -n "$TF_TOKEN" ] || die "Cannot get a token from the key file $CRED_FILE (credentials_file, used by Terraform)."
+  TF_IDENTITY="Terraform (key file $CRED_FILE)"
+else
+  TF_TOKEN="$(gcloud auth application-default print-access-token 2>/dev/null || true)"
+  [ -n "$TF_TOKEN" ] || die "Application Default Credentials (used by Terraform) are missing or expired. Run: gcloud auth application-default login"
+  TF_IDENTITY="Terraform (Application Default Credentials)"
+fi
 FOUND_PROJECT="$(gcloud projects describe "$PROJECT" --format='value(projectId)' 2>/dev/null || true)"
 [ "$FOUND_PROJECT" = "$PROJECT" ] || die "Project $PROJECT (from $TFVARS) cannot be read with the current gcloud account."
 okay "Google Cloud sessions work; project $PROJECT is reachable"
@@ -198,6 +219,7 @@ fi
 # (5) GitHub mode: the token works, sees the repository, and does not expire soon.
 GITHUB_MODE=0
 WORKFLOWS_STATE="not used (GCS mode)"
+WORKFLOWS_PR=""
 if [ -n "$(tfvar schema_repo_name)" ]; then
   GITHUB_MODE=1
   command -v gh >/dev/null 2>&1 || die "gh is required in GitHub mode but not installed."
@@ -211,6 +233,15 @@ if [ -n "$(tfvar schema_repo_name)" ]; then
     exit 1
   fi
   if grep -q "Nothing to update" "$TMP/workflows.txt"; then WORKFLOWS_STATE="up to date"; else WORKFLOWS_STATE="needs update"; fi
+  # A pull request from an earlier run may still wait for its merge: then it is reported, not opened
+  # again (the default branch differs until someone merges it).
+  if [ "$WORKFLOWS_STATE" = "needs update" ]; then
+    REPO="$(tfvar schema_repo_owner)/$(tfvar schema_repo_name)"
+    OPEN_PRS="$(gh api "repos/$REPO/pulls?state=open&per_page=100" 2>"$TMP/err")" \
+      || die "Cannot list the open pull requests of $REPO: $(head -c 200 "$TMP/err")"
+    WORKFLOWS_PR="$(printf '%s' "$OPEN_PRS" | jq -r '[.[]? | select(.head.ref | startswith("chore/update-workflows-"))][0].html_url // empty' 2>/dev/null || true)"
+    [ -n "$WORKFLOWS_PR" ] && WORKFLOWS_STATE="update waiting for its merge: $WORKFLOWS_PR"
+  fi
   okay "GitHub: $(head -1 "$TMP/workflows.txt"); workflows $WORKFLOWS_STATE"
   EXPIRY="$(gh api -i user 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1) == "github-authentication-token-expiration" { print $2; exit }' || true)"
   if [ -n "$EXPIRY" ]; then
@@ -224,7 +255,7 @@ if [ -n "$(tfvar schema_repo_name)" ]; then
   fi
 fi
 
-# (9) Permissions, for both identities: Terraform (ADC) changes the function, table and gateway;
+# (9) Permissions, for both identities: Terraform changes the function, table and gateway;
 # the gcloud account makes the snapshot and updates the clustering. Each permission is tested on
 # the resource it applies to: access to the table and the buckets is often granted on the dataset
 # or the bucket (for example the project owners' default access), which a test on the project does
@@ -232,12 +263,16 @@ fi
 # missing permission there stops the script before anything else is touched.
 FN_BUCKET="$(jq -r '[.resources[]? | select(.type == "google_storage_bucket" and .name == "eventvalidatorfunction_bucket") | .instances[0].attributes.name][0] // empty' "$STATE")"
 [ -n "$FN_BUCKET" ] || die "Cannot read the function source bucket from the Terraform state."
-missing_permissions() { # <token> <project|table|bucket> <permission...>; prints the ones not granted
+FN_SA="$(jq -r '[.resources[]? | select(.type == "google_service_account" and .name == "function_sa") | .instances[0].attributes.email][0] // empty' "$STATE")"
+[ -n "$FN_SA" ] || die "Cannot read the function's service account from the Terraform state."
+missing_permissions() { # <token> <project|table|bucket|sa> <permission...>; prints the ones not granted
   local token="$1" scope="$2"; shift 2
   local url p
   case "$scope" in
     project) url="https://cloudresourcemanager.googleapis.com/v1/projects/$PROJECT:testIamPermissions" ;;
     table)   url="https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT/datasets/$DATASET/tables/$TABLE:testIamPermissions" ;;
+    # "Act as" the function's service account is often granted on that account only.
+    sa)      url="https://iam.googleapis.com/v1/projects/$PROJECT/serviceAccounts/$FN_SA:testIamPermissions" ;;
     bucket)  url="https://storage.googleapis.com/storage/v1/b/$FN_BUCKET/iam/testPermissions?"
              for p in "$@"; do url="${url}permissions=$p&"; done ;;
   esac
@@ -254,7 +289,8 @@ missing_permissions() { # <token> <project|table|bucket> <permission...>; prints
     "$TMP/perm.json" >/dev/null 2>&1 || return 2
   jq -r '($ARGS.positional - (.permissions // []))[]' --args "$@" < "$TMP/perm.json"
 }
-TF_PROJECT_PERMS="cloudfunctions.functions.update apigateway.apiconfigs.create apigateway.gateways.update iam.serviceAccounts.actAs"
+# apiconfigs.delete: the old gateway configuration is deleted after the new one is live.
+TF_PROJECT_PERMS="cloudfunctions.functions.update apigateway.apiconfigs.create apigateway.apiconfigs.delete apigateway.gateways.update"
 [ "$UI_FOUND" -eq 1 ] && TF_PROJECT_PERMS="$TF_PROJECT_PERMS run.services.update"
 MISSING_TF=""
 MISSING_CLI=""
@@ -262,12 +298,13 @@ MISSING_CLI=""
 for check in "TF project $TF_PROJECT_PERMS" \
              "TF table bigquery.tables.get bigquery.tables.update" \
              "TF bucket storage.objects.create storage.objects.delete" \
+             "TF sa iam.serviceAccounts.actAs" \
              "CLI project bigquery.jobs.create cloudfunctions.functions.get" \
              "CLI table bigquery.tables.get bigquery.tables.update bigquery.tables.createSnapshot"; do
   set -- $check
   who="$1" scope="$2"; shift 2
   if [ "$who" = "TF" ]; then
-    m="$(missing_permissions "$ADC_TOKEN" "$scope" "$@")" || die "Cannot check the permissions of the Terraform credentials (Application Default Credentials) on the $scope."
+    m="$(missing_permissions "$TF_TOKEN" "$scope" "$@")" || die "Cannot check the permissions of $TF_IDENTITY on the $scope."
     MISSING_TF="$MISSING_TF $m"
   else
     m="$(missing_permissions "$CLI_TOKEN" "$scope" "$@")" || die "Cannot check the permissions of the gcloud account on the $scope."
@@ -278,7 +315,7 @@ MISSING_TF="$(echo $MISSING_TF)"
 MISSING_CLI="$(echo $MISSING_CLI)"
 if [ -n "$MISSING_TF$MISSING_CLI" ]; then
   echo "Error: missing permissions in project $PROJECT:" >&2
-  [ -n "$MISSING_TF" ] && echo "  Terraform (Application Default Credentials): $(echo $MISSING_TF)" >&2
+  [ -n "$MISSING_TF" ] && echo "  $TF_IDENTITY: $(echo $MISSING_TF)" >&2
   [ -n "$MISSING_CLI" ] && echo "  gcloud account: $(echo $MISSING_CLI)" >&2
   echo "Nothing was changed." >&2
   exit 1
@@ -304,12 +341,21 @@ set -e
 
 terraform -chdir="$BACKEND" show -json "$PLAN" > "$TMP/plan.json" 2>"$TMP/err" || die "Cannot read the saved plan."
 jq -r '.resource_changes[]? | select(.change.actions != ["no-op"] and .change.actions != ["read"])
-       | "\(.address)\t\(.change.actions | join(","))"' "$TMP/plan.json" > "$TMP/changes.tsv" 2>"$TMP/err" \
+       | "\(.address)\t\(.change.actions | join(","))\t\(if .deposed then "deposed" else "-" end)"' \
+  "$TMP/plan.json" > "$TMP/changes.tsv" 2>"$TMP/err" \
   || die "Cannot read the saved plan (terraform show -json gave no valid JSON)."
 
 # Every change must be on this list. Anything else (above all: deleting or recreating the table,
 # dataset, buckets or API key) stops the script.
-allowed() { # <address without index> <actions>
+allowed() { # <address without index> <actions> <deposed or ->
+  # An interrupted earlier apply can leave the old gateway configuration or the old function
+  # archive in the state as "deposed": deleting that leftover is what the earlier run meant to do.
+  if [ "$3" = "deposed" ]; then
+    case "$1|$2" in
+      google_api_gateway_api_config.api_cfg\|delete|google_storage_bucket_object.eventvalidatorfunction_object\|delete) return 0 ;;
+    esac
+    return 1
+  fi
   case "$1|$2" in
     google_bigquery_table.event_validator_data_table\|update) return 0 ;;
     google_cloudfunctions2_function.function\|update) return 0 ;;
@@ -325,14 +371,16 @@ allowed() { # <address without index> <actions>
 }
 BLOCKED=""
 TF_CHANGES=0
-while IFS="$(printf '\t')" read -r address actions; do
+while IFS="$(printf '\t')" read -r address actions deposed; do
   [ -n "$address" ] || continue
   TF_CHANGES=$((TF_CHANGES + 1))
   base="${address%%\[*}"
-  if allowed "$base" "$actions"; then
-    printf '  %-18s %s\n' "$actions" "$address"
+  note=""
+  [ "$deposed" = "deposed" ] && note=" (left over from an earlier run)"
+  if allowed "$base" "$actions" "$deposed"; then
+    printf '  %-18s %s%s\n' "$actions" "$address" "$note"
   else
-    printf '  %-18s %s   <- NOT ALLOWED\n' "$actions" "$address"
+    printf '  %-18s %s%s   <- NOT ALLOWED\n' "$actions" "$address" "$note"
     BLOCKED="$BLOCKED $address"
   fi
 done < "$TMP/changes.tsv"
@@ -347,12 +395,73 @@ fi
 echo
 
 # ---------------------------------------------------------------------------------------------
+# Final check, used after the changes and also when there is nothing to change.
+# ---------------------------------------------------------------------------------------------
+# A dry run validates against the real schemas and writes nothing to BigQuery. Every answer of the
+# upgraded validator carries "dry_run" and the workspace that served it; a path the gateway does not
+# know is answered by the gateway itself, and a workspace path that loses its last segment on the
+# way comes back as "default".
+gateway_answers() { # <path> <expected workspace>
+  local rc=0
+  secret_curl "" "https://$GATEWAY_HOST/$1?key=$API_KEY&dry_run=true" -X POST \
+    -H 'Content-Type: application/json' --data-binary @"$TMP/body.json" -o "$TMP/answer.json" 2>/dev/null || true
+  jq -e --arg w "$2" '.dry_run == true and .workspace == $w' "$TMP/answer.json" >/dev/null 2>&1 || rc=1
+  rm -f "$TMP/answer.json"
+  return "$rc"
+}
+final_check() { # prints the results; fails when any check fails
+  local errors=0 state check path expected deadline waited=0
+  echo "Final check"
+  state="$(gcloud functions describe "$FUNCTION" --region="$REGION" --project="$PROJECT" --format='value(state)' 2>/dev/null || true)"
+  if [ "$state" = "ACTIVE" ]; then okay "function $FUNCTION is ACTIVE"; else echo "  ERROR: function state is ${state:-unknown}"; errors=1; fi
+  GATEWAY_HOST="$(terraform -chdir="$BACKEND" output -raw api_gateway_url 2>/dev/null || true)"
+  API_KEY="$(terraform -chdir="$BACKEND" output -raw api_key 2>/dev/null || true)"
+  if [ -z "$GATEWAY_HOST" ] || [ -z "$API_KEY" ]; then
+    echo "  ERROR: cannot read the gateway address or API key from the Terraform outputs"
+    return 1
+  fi
+  printf '{"data":{"event_name":"ev_health_check"}}' > "$TMP/body.json"
+  deadline=$(( $(date +%s) + GATEWAY_WAIT ))
+  for check in "eventsValidator default" "eventsValidator/upgrade-check upgrade-check"; do
+    path="${check%% *}"; expected="${check##* }"
+    until gateway_answers "$path" "$expected"; do
+      if [ "$(date +%s)" -ge "$deadline" ]; then break; fi
+      if [ "$waited" -eq 0 ]; then
+        echo "  waiting for the gateway: a new configuration can take up to $((GATEWAY_WAIT / 60)) minutes to reach every region..."
+        waited=1
+      fi
+      sleep "$GATEWAY_INTERVAL"
+    done
+    if gateway_answers "$path" "$expected"; then
+      okay "gateway and validator answer on /$path (workspace $expected)"
+    else
+      echo "  ERROR: no answer from the upgraded validator on /$path"; errors=1
+    fi
+  done
+  echo
+  [ "$errors" -eq 0 ]
+}
+
+# Old local copies go only after a fully successful run, and only when they are both older than
+# BACKUP_MAX_AGE_DAYS and not among the BACKUP_KEEP newest: re-runs of one upgrade never remove the
+# copy taken before its first change, and old tokens do not stay around for ever.
+rotate_backups() {
+  local cutoff old
+  cutoff="$(date -u -v-"${BACKUP_MAX_AGE_DAYS}"d +%Y%m%d-%H%M%S 2>/dev/null || date -u -d "$BACKUP_MAX_AGE_DAYS days ago" +%Y%m%d-%H%M%S)"
+  # shellcheck disable=SC2012
+  { ls -1 "$BACKUP_ROOT" 2>/dev/null | grep -E '^[0-9]{8}-[0-9]{6}$' || true; } | sort -r | tail -n +$((BACKUP_KEEP + 1)) \
+    | while read -r old; do
+        if [[ "$old" < "$cutoff" ]]; then rm -rf "${BACKUP_ROOT:?}/$old"; fi
+      done
+}
+
+# ---------------------------------------------------------------------------------------------
 # 3. Summary and confirmation.
 # ---------------------------------------------------------------------------------------------
 NEED_CLUSTERING=0
 [ "$CURRENT_CLUSTERING" = "$CLUSTERING" ] || NEED_CLUSTERING=1
 NEED_WORKFLOWS=0
-[ "$GITHUB_MODE" -eq 1 ] && [ "$WORKFLOWS_STATE" != "up to date" ] && NEED_WORKFLOWS=1
+[ "$GITHUB_MODE" -eq 1 ] && [ "$WORKFLOWS_STATE" = "needs update" ] && NEED_WORKFLOWS=1
 MISSING_KEYS=""
 has_tfvar LOG_ACTUAL_VALUES_FLAG || MISSING_KEYS="$MISSING_KEYS LOG_ACTUAL_VALUES_FLAG"
 
@@ -368,6 +477,12 @@ echo
 
 if [ "$TF_CHANGES" -eq 0 ] && [ "$NEED_CLUSTERING" -eq 0 ] && [ "$NEED_WORKFLOWS" -eq 0 ] && [ -z "$MISSING_KEYS" ]; then
   echo "Nothing to upgrade."
+  [ -n "$WORKFLOWS_PR" ] && echo "Still to do: merge the workflow pull request, otherwise workspace folders do not reach the bucket: $WORKFLOWS_PR"
+  echo
+  # The final check runs here too: a re-run after a failed final check must check again instead of
+  # reporting success. Safe in a dry run: the deployed validator is the current one (no Terraform
+  # change), so the dry-run requests write nothing.
+  final_check || die "Nothing needed changing, but the installation fails the final check (see above). If only the gateway failed, it may still be spreading a new configuration: wait a few minutes and run upgrade.sh again."
   exit 0
 fi
 
@@ -399,11 +514,6 @@ for src in "$BACKEND/terraform.tfvars" "$BACKEND/terraform.tfstate" "$UI_DIR/ter
   chmod 600 "$dst"
 done
 okay "local copy of the tfvars files and Terraform states: backups/$STAMP/ (private)"
-# Keep the newest copies only: old copies hold old tokens.
-# shellcheck disable=SC2012
-{ ls -1 "$BACKUP_ROOT" | grep -E '^[0-9]{8}-[0-9]{6}$' || true; } | sort -r | tail -n +$((BACKUP_KEEP + 1)) | while read -r old; do
-  rm -rf "${BACKUP_ROOT:?}/$old"
-done
 
 # The snapshot protects the log table, so it is made only when the table can be touched: by
 # Terraform (the table is a target) or by the clustering update.
@@ -469,39 +579,11 @@ echo
 # ---------------------------------------------------------------------------------------------
 # 6. Final check.
 # ---------------------------------------------------------------------------------------------
-echo "Final check"
-FINAL_ERRORS=0
-STATE_NOW="$(gcloud functions describe "$FUNCTION" --region="$REGION" --project="$PROJECT" --format='value(state)' 2>/dev/null || true)"
-if [ "$STATE_NOW" = "ACTIVE" ]; then okay "function $FUNCTION is ACTIVE"; else echo "  ERROR: function state is ${STATE_NOW:-unknown}"; FINAL_ERRORS=1; fi
-
-GATEWAY_HOST="$(terraform -chdir="$BACKEND" output -raw api_gateway_url 2>/dev/null || true)"
-API_KEY="$(terraform -chdir="$BACKEND" output -raw api_key 2>/dev/null || true)"
-if [ -z "$GATEWAY_HOST" ] || [ -z "$API_KEY" ]; then
-  echo "  ERROR: cannot read the gateway address or API key from the Terraform outputs"; FINAL_ERRORS=1
-else
-  # A dry run validates against the real schemas and writes nothing to BigQuery. Every answer of
-  # the upgraded validator carries "dry_run" and the workspace that served it; a path the gateway
-  # does not know is answered by the gateway itself, and a workspace path that loses its last
-  # segment on the way comes back as "default".
-  printf '{"data":{"event_name":"ev_health_check"}}' > "$TMP/body.json"
-  for check in "eventsValidator default" "eventsValidator/upgrade-check upgrade-check"; do
-    path="${check%% *}"; expected="${check##* }"
-    secret_curl "" "https://$GATEWAY_HOST/$path?key=$API_KEY&dry_run=true" -X POST \
-      -H 'Content-Type: application/json' --data-binary @"$TMP/body.json" -o "$TMP/answer.json" 2>/dev/null || true
-    if jq -e --arg w "$expected" '.dry_run == true and .workspace == $w' "$TMP/answer.json" >/dev/null 2>&1; then
-      okay "gateway and validator answer on /$path (workspace $expected)"
-    else
-      echo "  ERROR: no answer from the upgraded validator on /$path"; FINAL_ERRORS=1
-    fi
-    rm -f "$TMP/answer.json"
-  done
-fi
-echo
-
-if [ "$FINAL_ERRORS" -ne 0 ]; then
+if ! final_check; then
   restore_hint
-  die "The upgrade finished with errors in the final check (see above)."
+  die "The upgrade finished with errors in the final check (see above). If only the gateway failed, it may still be spreading the new configuration: wait a few minutes and run upgrade.sh again before restoring anything."
 fi
+rotate_backups
 echo "Upgrade done."
 echo "Backups: backups/$STAMP/$( [ -n "$SNAPSHOT_REF" ] && echo " and snapshot $SNAPSHOT_REF (7 days)")."
 [ -n "$PR_LINE" ] && echo "Merge the workflow pull request, otherwise workspace folders do not reach the bucket. $PR_LINE"
