@@ -604,7 +604,7 @@ LOG_ACTUAL_VALUES_FLAG      = $LOG_ACTUAL_VALUES
 backend_min_instances = $BACKEND_MIN_INST
 backend_max_instances = $BACKEND_MAX_INST
 
-deletion_protection   = false
+deletion_protection   = true
 force_destroy_buckets = true
 
 # GitHub Integration

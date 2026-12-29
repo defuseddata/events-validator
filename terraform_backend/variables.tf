@@ -61,9 +61,9 @@ variable "EVENT_NAME_ATTRIBUTE" {
 }
 
 variable "deletion_protection" {
-  description = "Protect resource from deletion"
+  description = "Stop Terraform from deleting or recreating the BigQuery log table. Set to false only to remove the installation on purpose."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "force_destroy_buckets" {
