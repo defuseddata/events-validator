@@ -61,6 +61,18 @@ class GcsListingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "403"):
             storage.list_schemas()
 
+    def test_a_working_listing_can_still_be_empty_or_list_schemas(self):
+        def blob(name):
+            b = MagicMock()
+            b.name = name
+            return b
+        bucket = MagicMock()
+        bucket.list_blobs.return_value = []
+        with patch.object(gcp, "get_bucket", return_value=bucket):
+            self.assertEqual(storage.list_schemas(), [])  # an empty workspace is not an error
+            bucket.list_blobs.return_value = [blob("purchase.json"), blob("repo.json"), blob("notes.txt")]
+            self.assertEqual(storage.list_schemas(), ["purchase.json"])
+
     def test_no_client_raises(self):
         with patch.object(gcp, "get_bucket", return_value=None), self.assertRaises(RuntimeError):
             storage.list_schemas()
