@@ -550,7 +550,7 @@ In GitHub mode it is in the repository root (read from the default branch; the U
 
 **What access lists protect.** Access lists control what people can see and change **inside the Events Validator web app**. They do not protect data reached any other way: BigQuery, Looker Studio reports, the Google Cloud console, the storage bucket, the GitHub schema repository, or the validation endpoint (anyone with the API key can send events to any workspace). The app's own service account can read and write every workspace. If two clients must be strictly isolated, use separate installations.
 
-**Adding a person takes two steps.** The operator gives them sign-in access (IAP, in Terraform). An admin then adds them to a workspace in the Admin page.
+**Adding a person takes two steps.** The operator gives them sign-in access (IAP, in Terraform). An admin then adds them to a workspace on the Workspaces page.
 
 **Personal data.** In GitHub mode the lists, with email addresses, are stored in the schema repository and its history.
 

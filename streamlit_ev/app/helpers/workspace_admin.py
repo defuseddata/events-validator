@@ -354,7 +354,7 @@ def _github_create(ws_id: str, name: str, copy_default: bool) -> Dict[str, Any]:
     start = f"a copy of the {copied} files of `default`" if copy_default else "no schemas"
     body = (f"Creates the workspace **{name}** (`{ws_id}`), starting with {start}.\n\n"
             f"After approval its endpoint is `/eventsValidator/{ws_id}`. Events sent there are rejected "
-            f"until the workspace has schemas.\n\nRequested from the Events Validator Admin page.")
+            f"until the workspace has schemas.\n\nRequested from the Events Validator Workspaces page.")
     return _open_request("create", ws_id, changes, snap, f"Create workspace {ws_id}", body)
 
 
@@ -376,7 +376,7 @@ def _github_rename(ws_id: str, name: str) -> Dict[str, Any]:
     changes = [{"path": gh.WORKSPACES_FILE, "mode": "100644", "type": "blob",
                 "content": _workspaces_file_content(snap["workspaces_file"], entries)}]
     body = (f"Renames the workspace `{ws_id}` from **{old}** to **{name}**. Only the display name "
-            f"changes; the id and the endpoint stay the same.\n\nRequested from the Events Validator Admin page.")
+            f"changes; the id and the endpoint stay the same.\n\nRequested from the Events Validator Workspaces page.")
     return _open_request("rename", ws_id, changes, snap, f"Rename workspace {ws_id}", body)
 
 
@@ -416,7 +416,7 @@ def _github_delete(ws_id: str) -> Dict[str, Any]:
             f"the workspace from the validator. Its past results stay in the Validation Report data.\n\n"
             f"**Merge no other changes to `{ws_id}` before this request:** it deletes the files that existed "
             f"when it was sent, so a schema added later would stay behind without a workspace.\n\n"
-            f"Requested from the Events Validator Admin page.")
+            f"Requested from the Events Validator Workspaces page.")
     return _open_request("delete", ws_id, changes, snap, f"Delete workspace {ws_id}", body)
 
 

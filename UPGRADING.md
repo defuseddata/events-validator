@@ -31,7 +31,7 @@ Note that `./install.sh --reinstall` is not an upgrade: it rewrites the `terrafo
 Read "Access Control" in the README first. Then:
 
 1. Upgrade and deploy the new UI image, with `access_control = "off"`.
-2. Make sure `access.json` exists and fill in members on the Admin page (merge the pull requests).
+2. Make sure `access.json` exists and fill in members on the Workspaces page (merge the pull requests).
 3. Confirm that the IAP audience the app expects (`IAP_AUDIENCE`, set by Terraform) is the one IAP
    really sends for your setup (direct IAP or load balancer). If it is wrong, **nobody** gets in,
    break-glass admins included. A way to check while access control is still off: save something on a

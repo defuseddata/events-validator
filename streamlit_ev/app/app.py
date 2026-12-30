@@ -24,7 +24,10 @@ st.session_state.setdefault("event_name", "")
 st.session_state.setdefault("schema", {})
 st.session_state.setdefault("schema_version", int(0))
 
-pages = ["Home", "Explorer", "Builder", "Params Repo", "Export", "Validation Report", "Admin"]
+# Menu label -> page key. "Workspaces" keeps the key "admin": session state, notices and tests use it.
+PAGE_KEYS = {"Home": "home", "Explorer": "explorer", "Builder": "builder", "Params Repo": "params repo",
+             "Export": "export", "Validation Report": "validation report", "Workspaces": "admin"}
+pages = list(PAGE_KEYS)
 # Access control, before anything else: who is this and what may they open. Fails closed.
 try:
     gate.check()
@@ -37,7 +40,7 @@ except Exception:
 # Map session state page to index
 current_page = st.session_state.page.lower()
 try:
-    default_idx = [p.lower() for p in pages].index(current_page)
+    default_idx = list(PAGE_KEYS.values()).index(current_page)
 except ValueError:
     default_idx = 0
 
@@ -45,7 +48,7 @@ with st.container():
     selected = option_menu(
         None,
         pages,
-        icons=["house", "list", "tools", "book", "file-earmark-arrow-up", "activity", "gear"],
+        icons=["house", "list", "tools", "book", "file-earmark-arrow-up", "activity", "grid"],
         orientation="horizontal",
         default_index=default_idx,
         styles={
@@ -55,8 +58,8 @@ with st.container():
     )
 
 # Only update if the user manually clicked the menu
-if selected.lower() != st.session_state.page.lower():
-    st.session_state.page = selected.lower()
+if PAGE_KEYS[selected] != st.session_state.page.lower():
+    st.session_state.page = PAGE_KEYS[selected]
     st.rerun()
 
 try:    
@@ -83,7 +86,12 @@ try:
 except Exception as e:
     print("TRACEBACK:", traceback.format_exc())
     # A traceback can name other workspaces and branches: admins only.
-    if authz.session_is_admin():
+    try:
+        admin = authz.session_is_admin()
+    except Exception:  # whatever broke the page may break this too: then say nothing specific
+        print("TRACEBACK:", traceback.format_exc())
+        admin = False
+    if admin:
         st.error(f"An error occurred: {e}")
         st.error(f"An error occurred while fetching schemas: {traceback.format_exc()}")
     else:

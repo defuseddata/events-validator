@@ -162,7 +162,7 @@ def _request_body(target: Optional[str], added: List[str], removed: List[str]) -
         lines.append("Added: " + ", ".join(code(e) for e in added))
     if removed:
         lines.append("Removed: " + ", ".join(code(e) for e in removed))
-    lines += ["", f"Requested by {code(authz.actor())} from the Events Validator Admin page. "
+    lines += ["", f"Requested by {code(authz.actor())} from the Events Validator Workspaces page. "
                   "The change applies after approval."]
     return "\n".join(lines)
 
