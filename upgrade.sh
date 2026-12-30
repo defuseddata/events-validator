@@ -148,7 +148,8 @@ CLI_TOKEN="$(gcloud auth print-access-token 2>/dev/null || true)"
 CRED_FILE="$(tfvar credentials_file)"
 if [ -n "$CRED_FILE" ]; then
   # Terraform runs in terraform_backend/, so a relative path is relative to that directory.
-  case "$CRED_FILE" in /*) CRED_PATH="$CRED_FILE" ;; *) CRED_PATH="$BACKEND/$CRED_FILE" ;; esac
+  # Terraform's file() expands a leading ~/ too.
+  case "$CRED_FILE" in /*) CRED_PATH="$CRED_FILE" ;; "~/"*) CRED_PATH="$HOME/${CRED_FILE#\~/}" ;; *) CRED_PATH="$BACKEND/$CRED_FILE" ;; esac
   [ -f "$CRED_PATH" ] || die "credentials_file in $TFVARS is $CRED_FILE, but there is no such file (relative paths start in terraform_backend/)."
   TF_TOKEN="$(GOOGLE_APPLICATION_CREDENTIALS="$CRED_PATH" gcloud auth application-default print-access-token 2>/dev/null || true)"
   [ -n "$TF_TOKEN" ] || die "Cannot get a token from the key file $CRED_FILE (credentials_file, used by Terraform)."
@@ -306,7 +307,8 @@ missing_permissions() { # <token> <project|table|bucket|sa> <permission...>; pri
 }
 # apiconfigs.delete: the old gateway configuration is deleted after the new one is live.
 TF_PROJECT_PERMS="cloudfunctions.functions.update apigateway.apiconfigs.create apigateway.apiconfigs.delete apigateway.gateways.update"
-[ "$UI_FOUND" -eq 1 ] && TF_PROJECT_PERMS="$TF_PROJECT_PERMS run.services.update"
+# No Cloud Run permission here: these are the backend's credentials, and the UI is applied with
+# its own (credentials_file in terraform_ui/terraform.tfvars), which may be another identity.
 MISSING_TF=""
 MISSING_CLI=""
 # shellcheck disable=SC2086
@@ -452,6 +454,23 @@ ui_skip() { # <reason>
 }
 ui_checks() {
   echo "UI"
+  # terraform_ui is applied with that module's own credentials, which may be another identity than
+  # the backend's: check that they work and may update the Cloud Run service.
+  local cred cred_path token who missing
+  cred="$(ui_tfvar credentials_file)"
+  if [ -n "$cred" ]; then
+    case "$cred" in /*) cred_path="$cred" ;; "~/"*) cred_path="$HOME/${cred#\~/}" ;; *) cred_path="$UI_DIR/$cred" ;; esac
+    [ -f "$cred_path" ] || { ui_skip "credentials_file in terraform_ui/terraform.tfvars is $cred, but there is no such file"; return 0; }
+    token="$(GOOGLE_APPLICATION_CREDENTIALS="$cred_path" gcloud auth application-default print-access-token 2>/dev/null || true)"
+    who="key file $cred"
+  else
+    token="$(gcloud auth application-default print-access-token 2>/dev/null || true)"
+    who="Application Default Credentials"
+  fi
+  [ -n "$token" ] || { ui_skip "no token from the UI's Terraform credentials ($who)"; return 0; }
+  missing="$(missing_permissions "$token" project run.services.update)" \
+    || { ui_skip "cannot check the permissions of the UI's Terraform credentials ($who)"; return 0; }
+  [ -z "$(echo $missing)" ] || { ui_skip "the UI's Terraform credentials ($who) lack $(echo $missing)"; return 0; }
   # Where the UI reads access.json from: its own settings.
   if [ -n "$(ui_tfvar schema_repo_name)" ]; then
     command -v gh >/dev/null 2>&1 || { ui_skip "gh is required in GitHub mode but not installed"; return 0; }

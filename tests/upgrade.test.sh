@@ -315,6 +315,7 @@ check "backup files are 600, directories 700" 'for f in "$T/root/backups/"*/*; d
 check "the backup holds the tfvars before the change" '! grep -q LOG_ACTUAL_VALUES_FLAG "$T/root/backups/"*/terraform_backend-terraform.tfvars'
 check "final check on both gateway paths" 'echo "$OUT" | grep -q "answer on /eventsValidator (workspace default)" && echo "$OUT" | grep -q "answer on /eventsValidator/upgrade-check (workspace upgrade-check)"'
 check "UI found and left for a separate step" 'echo "$OUT" | grep -q "UI: found" && echo "$OUT" | grep -q "UI: update it separately"'
+check "no Cloud Run permission asked of the backend's credentials (the UI has its own)" '! grep -q "run.services.update" "$T/log.curlcfg"'
 
 echo "secrets never reach the output or any command line"
 for secret in CLI-TOKEN-111 ADC-TOKEN-222 FAKE-API-KEY-999 ghp_FAKEGITHUBTOKEN1234567890; do
@@ -496,6 +497,10 @@ reset; printf '{"type":"service_account"}\n' > "$T/root/terraform_backend/sa-key
 printf 'credentials_file    = "sa-key.json"\n' >> "$T/root/terraform_backend/terraform.tfvars"
 STUB_DENY=cloudfunctions.functions.update run
 check "missing permission is named for the key file" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Terraform (key file sa-key.json): cloudfunctions.functions.update"'
+reset; mkdir -p "$T/home/keys"; printf '{"type":"service_account"}\n' > "$T/home/keys/sa-key.json"
+printf 'credentials_file    = "~/keys/sa-key.json"\n' >> "$T/root/terraform_backend/terraform.tfvars"
+HOME="$T/home" STUB_ADC_MISSING=1 run
+check "a key file under ~/ is found in the home directory, as Terraform finds it" '[ $RC -eq 0 ] && grep -q "KEYFILE $T/home/keys/sa-key.json" "$T/log.keyfile"'
 reset; printf 'credentials_file    = "missing.json"\n' >> "$T/root/terraform_backend/terraform.tfvars"
 run
 check "key file that does not exist: stops" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "credentials_file in .* is missing.json, but there is no such file"'
@@ -663,6 +668,10 @@ reset_ui; STUB_NO_KEY_UID=1 run --apply --yes
 check "no key uid: warning, the rest is added" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "uid of the API key was not found" && ! uitfvars | grep -q validator_api_key_uid'
 reset; cp "$T/fix/state-ui.json" "$T/root/terraform_ui/terraform.tfstate"; run --apply --yes --admin=boss@example.com
 check "UI state without tfvars: not touched" '[ $RC -eq 0 ] && [ "$(ui_applies)" -eq 0 ] && echo "$OUT" | grep -q "no terraform_ui/terraform.tfvars"'
+reset_ui; STUB_DENY=run.services.update run
+check "UI credentials without Cloud Run rights: the UI is skipped, the backend still checked" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "the UI is skipped: the UI.s Terraform credentials (Application Default Credentials) lack run.services.update" && [ "$(ui_applies)" -eq 0 ]'
+reset_ui; run
+check "UI credentials are checked for Cloud Run" 'grep -q "^BODY https://cloudresourcemanager.googleapis.com/v1/projects/demo-project:testIamPermissions .*run.services.update" "$T/log.curlcfg"'
 reset; run --apply --yes --admin=boss@example.com
 check "no UI: no access.json, no UI plan" '[ $RC -eq 0 ] && [ ! -e "$T/log.put" ] && [ "$(called "terraform_ui")" -eq 0 ]'
 
