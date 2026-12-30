@@ -121,6 +121,13 @@ class TestReportShowsWorkspace(unittest.TestCase):
         self.assertIn("Workspace: default", [c.value for c in at.caption])
         self.assertEqual(at.session_state["fetched_for"], ["default"])
 
+    def test_the_report_says_it_shows_production_logs(self):
+        at = AppTest.from_string(SCRIPT, default_timeout=30).run()
+        self.assertIn(
+            "This report shows what the live validator logged in production, not the branch selected in the app.",
+            [c.value for c in at.caption],
+        )
+
     def test_named_workspace(self):
         at = AppTest.from_string(SCRIPT, default_timeout=30)
         at.session_state["workspace"] = "demo-b"

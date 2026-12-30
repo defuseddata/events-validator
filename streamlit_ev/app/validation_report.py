@@ -238,6 +238,7 @@ def compute_anchor_range(anchor: str, unit: str, n: int, today):
 
 def render_validation_report():
     st.title("Validation Report")
+    st.caption("This report shows what the live validator logged in production, not the branch selected in the app.")
     workspace = get_current_workspace()
     st.caption(f"Workspace: {workspace}")
 

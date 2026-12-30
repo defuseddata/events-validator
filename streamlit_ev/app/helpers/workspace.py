@@ -96,6 +96,8 @@ def set_current_workspace(workspace: str) -> None:
     if get_current_workspace() == workspace:
         return
     st.session_state[_SESSION_KEY] = workspace
+    # A waiting "Confirm Schema Updates" holds schemas of the previous workspace.
+    st.session_state.pop("pending_confirmation", None)
     reset_session_caches()
     clear_builder_state()
 

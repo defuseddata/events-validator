@@ -3,6 +3,50 @@
 Notes for people who already run Events Validator. This file grows with each release; the sections
 below cover what is settled so far.
 
+## How to upgrade: `upgrade.sh`
+
+```bash
+./upgrade.sh                                   # checks and shows the plans, changes nothing
+./upgrade.sh --apply --admin=admin@example.com # backs up, then applies after confirmation
+```
+
+It updates the backend (log table before the function, targeted resources only), opens a pull request
+with the new workflows in GitHub mode (merge it, or workspace folders are not synced), and then, if
+`terraform_ui` has its state and tfvars in this checkout, updates the UI as step 8:
+
+- **`access.json` is created once**, only when it is missing and a first admin is given (`--admin`, or
+  the prompt). An existing file is never changed, even if it is broken.
+- After a **second confirmation**, the missing UI settings are appended to
+  `terraform_ui/terraform.tfvars` and the full `terraform_ui` plan shown before is applied.
+- **Access control is never turned on** by the script; it adds `access_control = "off"`.
+- **The UI image is not built.** The new pages only appear after you build and push the image (see
+  `terraform -chdir=terraform_ui output streamlit_build_command`, or "Build and Deploy" in the README)
+  and deploy a new revision. The new image contains a new dependency, so reusing the old one is not
+  enough. With `streamlit_image_tag = "latest"` any new revision runs the image pushed last.
+
+Note that `./install.sh --reinstall` is not an upgrade: it rewrites the `terraform.tfvars` files.
+
+## Turning on access control
+
+Read "Access Control" in the README first. Then:
+
+1. Upgrade and deploy the new UI image, with `access_control = "off"`.
+2. Make sure `access.json` exists and fill in members on the Admin page (merge the pull requests).
+3. Confirm that the IAP audience the app expects (`IAP_AUDIENCE`, set by Terraform) is the one IAP
+   really sends for your setup (direct IAP or load balancer). If it is wrong, **nobody** gets in,
+   break-glass admins included. A way to check while access control is still off: save something on a
+   test branch and look at the commit; its `Changed-by:` line must show your address, not
+   `unknown (access control off)`. (GCS mode: the `changed-by` metadata of a saved object.)
+4. Set `access_control = "enforced"` and `break_glass_admins` (also listed in `authorized_users`) in
+   `terraform_ui/terraform.tfvars`, run `terraform apply` there, and sign in. To go back, set `"off"`
+   and apply again.
+
+## Reserved workspace ids and branch prefixes
+
+`workspace` and `access` cannot be used for new workspaces, and branches starting with `workspace/` or
+`access/` are reserved for admin requests. With access control enforced, members can save only to
+`<workspace>/...` branches, so older branches without that prefix are for admins only.
+
 ## Sample schemas are loaded once and never updated
 
 The sample GA4 schemas and their `repo.json` are a starting point, not managed content. They are

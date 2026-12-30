@@ -11,6 +11,7 @@ from helpers.helpers import (
     update_repo_with_schema_usage
 )
 from helpers.storage import (
+    access_refusal,
     read_repo,
     write_schema,
     write_repo,
@@ -740,10 +741,15 @@ def render_builder():
 
     if not st.session_state.get("event_name"):
         # Leading/trailing spaces are dropped: "purchase " would otherwise be saved as "purchase .json".
+        # The callback also trims what the input shows, not only the stored value.
+        def _trim_event_name_input():
+            st.session_state.event_name_input = st.session_state.get("event_name_input", "").strip()
+
         st.session_state.event_name = st.text_input(
             "Enter event_name",
             placeholder="purchase",
             key="event_name_input",
+            on_change=_trim_event_name_input,
         ).strip()
     else:
         st.text_input(
@@ -938,13 +944,16 @@ def render_builder():
         empty_match_value_errors = find_empty_match_value_errors(schema)
 
         default_branch_blocked = direct_default_branch_save_blocked()
+        refusal = None if default_branch_blocked else access_refusal()
+        if refusal:
+            st.warning(refusal)
 
-        if event_name_conflict or event_name_error or schema_list_error or default_branch_blocked:
+        if event_name_conflict or event_name_error or schema_list_error or default_branch_blocked or refusal:
             if default_branch_blocked:
                 st.warning(
                     f"Saving straight to '{get_current_branch()}' is disabled: it is the production branch "
                     "and a save there reaches the validator right after the sync. "
-                    "Create a branch (Create Branch above), save there and open a pull request."
+                    "Create a branch with the + button next to the branch selector, save there and open a pull request."
                 )
             st.button("Save to GCS" if not is_github_mode() else "Save to GitHub", disabled=True, key="send_gcp_btn")
         elif st.session_state.event_name:

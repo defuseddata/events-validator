@@ -11,7 +11,7 @@ from typing import Optional, Sequence, Tuple
 
 import streamlit as st
 
-from helpers import environment, storage, sync_status
+from helpers import authz, environment, identity as identity_module, storage, sync_status
 from helpers.components import render_branch_selector
 from helpers.workspace import (
     DEFAULT_WORKSPACE,
@@ -23,6 +23,7 @@ from helpers.workspace import (
 QUERY_PARAM = "ws"
 SELECT_KEY = "context_ws"
 _PENDING_KEY = "context_pending_ws"      # target waiting for the "unsaved changes" answer
+_AFTER_KEY = "context_after_switch_page"  # page to open once the switch happens (Admin page)
 _DIALOG_EPOCH_KEY = "context_dialog_epoch"
 _SEEN_PARAM_KEY = "context_seen_ws_param"
 _LIST_OK_KEY = "context_ws_list_ok"
@@ -59,7 +60,7 @@ def resolve_query_workspace(
     return "switch", param
 
 
-def _md(text: str) -> str:
+def md_text(text: str) -> str:
     """Show user-provided text literally in Markdown (names, event names, URL values)."""
     return re.sub(r"([\\`*_\[\]<>:$~#|])", r"\\\1", " ".join(str(text).split()))
 
@@ -69,7 +70,7 @@ def _draft_dirty() -> bool:
     return is_builder_draft_dirty()
 
 
-def _sync_url(workspace: str) -> None:
+def sync_url(workspace: str) -> None:
     """Make `?ws=` match the workspace (absent for default) without treating it as a new deep link."""
     if workspace == DEFAULT_WORKSPACE:
         st.query_params.pop(QUERY_PARAM, None)
@@ -82,13 +83,17 @@ def _sync_url(workspace: str) -> None:
 def _switch(target: str) -> None:
     st.session_state.pop(_PENDING_KEY, None)
     set_current_workspace(target)
-    _sync_url(target)
+    sync_url(target)
+    page = st.session_state.pop(_AFTER_KEY, None)
+    if page:
+        st.session_state["page"] = page
 
 
 def _request_switch(target: str) -> None:
     """Switch now, or remember the target until the user answers the dialog."""
+    st.session_state.pop(_AFTER_KEY, None)
     if target == get_current_workspace():
-        _sync_url(target)
+        sync_url(target)
     elif _draft_dirty():
         st.session_state[_PENDING_KEY] = target
         # New widget keys for every opening of the dialog.
@@ -97,9 +102,44 @@ def _request_switch(target: str) -> None:
         _switch(target)
 
 
+def open_workspace(target: str, page: str) -> None:
+    """Switch to `target` the same way as the switcher, then open `page` and rerun.
+
+    With an unsaved Builder draft nothing changes yet: the dialog (`render_pending_switch`)
+    asks first, and the page opens only if the draft is discarded.
+    """
+    ask = target != get_current_workspace() and _draft_dirty()
+    _request_switch(target)
+    if ask:
+        st.session_state[_AFTER_KEY] = page
+    else:
+        st.session_state["page"] = page
+    st.rerun()
+
+
+def visible_workspaces(workspaces: list) -> list:
+    """The workspaces of the list that this person may open (all with access control off)."""
+    if not authz.is_enforced():
+        return workspaces
+    allowed = set(authz.allowed_workspaces(identity_module.current_identity(),
+                                           [w["id"] for w in workspaces]))
+    return [w for w in workspaces if w["id"] in allowed]
+
+
+def render_pending_switch(names: dict) -> None:
+    """Show the "unsaved changes" dialog when a switch is waiting for an answer."""
+    pending = st.session_state.get(_PENDING_KEY)
+    if pending and authz.is_enforced() and pending not in names:
+        st.session_state.pop(_PENDING_KEY, None)
+        return
+    if pending:
+        _draft_dialog(pending, names)
+
+
 def _keep_current() -> None:
     st.session_state.pop(_PENDING_KEY, None)
-    _sync_url(get_current_workspace())
+    st.session_state.pop(_AFTER_KEY, None)
+    sync_url(get_current_workspace())
 
 
 def _on_select() -> None:
@@ -113,12 +153,14 @@ def _on_select() -> None:
 # Dismissing (X, Esc, click outside) is the same as "Keep editing".
 @st.dialog("Unsaved changes in the Builder", on_dismiss=_keep_current)
 def _draft_dialog(target: str, names: dict) -> None:
-    current_name = _md(names.get(get_current_workspace(), get_current_workspace()))
-    target_name = _md(names.get(target, target))
+    current_name = md_text(names.get(get_current_workspace(), get_current_workspace()))
+    target_name = md_text(names.get(target, target))
     event = st.session_state.get("event_name")
-    event = f"**{_md(event)}**" if event else "a new schema"
+    event = f"**{md_text(event)}**" if event else "a new schema"
+    to_builder = st.session_state.get(_AFTER_KEY) == "builder"
     st.markdown(f"You are editing {event} in **{current_name}** and the changes are not saved. "
-                f"Opening **{target_name}** discards them.")
+                f"Opening **{target_name}**{' in the Builder' if to_builder else ''} discards them.")
+    st.markdown(f"A draft belongs to one workspace, so it cannot move to {target_name}.")
 
     epoch = st.session_state.get(_DIALOG_EPOCH_KEY, 0)
     keep, discard = st.columns(2)
@@ -144,11 +186,13 @@ def _apply_deep_link(ids: list) -> None:
     if action == "switch":
         _request_switch(target)
     elif action in ("invalid", "unknown"):
-        st.warning(f"Workspace '{_md(target[:80])}' does not exist or is not available; "
-                   f"staying in {_md(current)}.")
+        st.warning(f"Workspace '{md_text(target[:80])}' does not exist or is not available; "
+                   f"staying in {md_text(current)}.")
 
 
-def _read_workspaces() -> Optional[list]:
+def read_workspaces(quiet: bool = False) -> Optional[list]:
+    """The cached workspace list, or None when it cannot be read (the reason is then on the page,
+    unless `quiet`)."""
     cached = st.session_state.get(_LIST_CACHE_KEY)
     if cached and time.monotonic() - cached[0] < LIST_CACHE_SECONDS:
         st.session_state[_LIST_OK_KEY] = True
@@ -162,9 +206,10 @@ def _read_workspaces() -> Optional[list]:
         reason = " ".join(str(e).split())[:_MAX_REASON_LENGTH].rstrip(".") or type(e).__name__
         # Saving into the current workspace stays correct (its path does not depend on the list);
         # only switching is unavailable.
-        st.error(f"Could not read the list of workspaces: {_md(reason)}. "
-                 "You can keep working in the current workspace; switching is unavailable until "
-                 "the list can be read.")
+        if not quiet:
+            st.error(f"Could not read the list of workspaces: {md_text(reason)}. "
+                     "You can keep working in the current workspace; switching is unavailable until "
+                     "the list can be read.")
         return None
     st.session_state[_LIST_OK_KEY] = True
     st.session_state[_LIST_CACHE_KEY] = (time.monotonic(), workspaces)
@@ -172,21 +217,21 @@ def _read_workspaces() -> Optional[list]:
 
 
 def _render_selectors() -> None:
-    workspaces = _read_workspaces()
+    workspaces = read_workspaces()
     if workspaces is not None:
-        names = {w["id"]: w["name"] for w in workspaces}
+        names = {w["id"]: w["name"] for w in visible_workspaces(workspaces)}
         _apply_deep_link(list(names))
 
     workspace_col, branch_col = st.columns([1, 3], vertical_alignment="bottom")
     current = get_current_workspace()
     with workspace_col:
         if workspaces is None:
-            st.markdown(f"Workspace: **{_md(current)}**")
+            st.markdown(f"Workspace: **{md_text(current)}**")
         else:
             ids = list(names)
             if current not in names:
                 ids.append(current)
-                st.warning(f"Workspace '{_md(current)}' is no longer in the list of workspaces.")
+                st.warning(f"Workspace '{md_text(current)}' is no longer in the list of workspaces.")
             st.session_state[SELECT_KEY] = current
             st.selectbox(
                 "Workspace",
@@ -198,9 +243,8 @@ def _render_selectors() -> None:
     with branch_col:
         render_branch_selector(key="context_branch")
 
-    pending = st.session_state.get(_PENDING_KEY)
-    if workspaces is not None and pending:
-        _draft_dialog(pending, names)
+    if workspaces is not None:
+        render_pending_switch(names)
 
 
 def _environment_chip() -> None:
@@ -217,7 +261,7 @@ def _environment_chip() -> None:
     icon = None
     if state == "green":
         icon = ":material/lock:" if label == "Production" else ":material/check:"
-    st.badge(label, color=color, icon=icon, help=_md(detail))
+    st.badge(label, color=color, icon=icon, help=md_text(detail))
 
 
 _SYNC_BADGES = {
@@ -242,7 +286,7 @@ def _sync_chip() -> None:
     if state == sync_status.HIDDEN:  # the token cannot read Actions
         return
     label, color, icon = _SYNC_BADGES.get(state, ("Sync status unknown", "yellow", ":material/help:"))
-    st.badge(label, color=color, icon=icon, help=_md(detail) if detail else None)
+    st.badge(label, color=color, icon=icon, help=md_text(detail) if detail else None)
 
 
 def render_context_bar() -> None:

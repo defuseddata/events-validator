@@ -17,6 +17,8 @@ import streamlit as st
 from typing import Dict, List, Any, Tuple, Optional
 from dotenv import load_dotenv
 
+from helpers import authz
+
 load_dotenv()
 
 # Check which storage backend to use
@@ -30,8 +32,8 @@ def is_github_mode() -> bool:
 
 DEFAULT_BRANCH_BLOCKED_MESSAGE = (
     "Saving straight to the default branch is disabled: it is the production branch and a "
-    "save there reaches the validator right after the sync. Create a branch (Create Branch at "
-    "the top of the page), make the change there and open a pull request."
+    "save there reaches the validator right after the sync. Create a branch with the + button "
+    "next to the branch selector, make the change there and open a pull request."
 )
 
 
@@ -53,6 +55,12 @@ def _writes_to_blocked_default_branch(branch: Optional[str] = None) -> bool:
 def direct_default_branch_save_blocked() -> bool:
     """True when saving from the UI (current branch) would commit straight to the default branch."""
     return _writes_to_blocked_default_branch()
+
+
+def access_refusal() -> Optional[str]:
+    """Why the person of this session may not save here (workspace and branch), or None. For
+    disabling buttons with a reason; the write functions check again themselves."""
+    return authz.write_refusal(get_current_branch() if GITHUB_CONFIGURED else None)
 
 
 def _invalidate_environment_cache():
@@ -325,9 +333,13 @@ def write_repo(
         finally:
             _invalidate_environment_cache()
     else:
-        from helpers.gcp import writeRepoToJson
+        from helpers.gcp import writeRepoToJson, deleted_workspace_refusal
+        refusal = authz.write_refusal() or deleted_workspace_refusal()
+        if refusal:
+            return False, refusal
         try:
-            writeRepoToJson(content)
+            if writeRepoToJson(content) is False:
+                return False, "The parameter repository was not saved."
             return True, "Repository updated successfully"
         except Exception as e:
             return False, str(e)

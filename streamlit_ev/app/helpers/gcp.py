@@ -5,7 +5,8 @@ import json
 import os
 import streamlit as st
 from concurrent.futures import ThreadPoolExecutor
-from helpers.workspace import folder as workspace_folder
+from helpers import audit, authz
+from helpers.workspace import folder as workspace_folder, get_current_workspace
 load_dotenv()
 
 bucket_name = os.getenv("BUCKET_NAME")
@@ -68,7 +69,43 @@ def _blob_name(name, folder=None):
     return f"{folder}/{name}" if folder else name
 
 
+def _write_json(blob, text):
+    """Every JSON write of a schema or the registry: signed metadata and an audit line."""
+    ok = False
+    try:
+        blob.metadata = audit.blob_metadata()
+        blob.upload_from_string(data=text, content_type='application/json')
+        ok = True
+    finally:
+        audit.log("schema.write", get_current_workspace(), ok, object=blob.name if isinstance(blob.name, str) else None)
+
+WORKSPACE_DELETED_MESSAGE = "This workspace was deleted. Nothing was saved."
+
+
+def deleted_workspace_refusal():
+    """Why nothing may be written to the current workspace because it is gone, or None.
+
+    In the bucket a workspace is its folder, so a write from a session that still has a deleted one
+    open would create it again. Listed uncached on purpose; a failed listing refuses too."""
+    folder = workspace_folder()
+    if not folder:
+        return None
+    try:
+        if folder in listWorkspaceFolders():
+            return None
+    except Exception as e:
+        return f"Could not check that the workspace still exists. Nothing was saved. ({e})"
+    return WORKSPACE_DELETED_MESSAGE
+
 def uploadJson(data, destination_blob_name, silent=False):
+    refusal = authz.write_refusal() or deleted_workspace_refusal()
+    if refusal:
+        st.session_state.upload_status = False
+        st.session_state.upload_error = refusal
+        if not silent:
+            st.error(refusal)
+        return
+
     bucket = get_bucket()
     if not bucket:
         if not silent:
@@ -77,10 +114,7 @@ def uploadJson(data, destination_blob_name, silent=False):
 
     blob = bucket.blob(_blob_name(destination_blob_name))
     try:
-        blob.upload_from_string(
-            data=json.dumps(data),
-            content_type='application/json'
-        )
+        _write_json(blob, json.dumps(data))
         st.session_state.upload_status = True
     except Exception as e:
         st.session_state.upload_status = False
@@ -160,8 +194,9 @@ def readRepoFromJson():
             # Reading must not write: a mistyped or unprovisioned workspace would otherwise
             # get a phantom `<ws>/repo.json` in the bucket.
             return {}
-        empty_json = json.dumps({})
-        blob.upload_from_string(empty_json, content_type='application/json', )
+        if authz.write_refusal():
+            return {}
+        _write_json(blob, json.dumps({}))
         st.info(f"Repo file '{repo_file_name}' not found. Created a new one.")
         return {}
 
@@ -174,16 +209,20 @@ def readRepoFromJson():
         return {}
 
 def writeRepoToJson(repo_data):
+    """False when nothing was written."""
+    refusal = authz.write_refusal() or deleted_workspace_refusal()
+    if refusal:
+        st.error(refusal)
+        return False
     bucket = get_bucket()
     if not bucket:
         st.error("GCP not initialized")
-        return
+        return False
     blob = bucket.blob(_blob_name(repo_file_name))
     try:
-        blob.upload_from_string(
-            data=json.dumps(repo_data),
-            content_type='application/json'
-        )
+        _write_json(blob, json.dumps(repo_data))
         st.success(f"Repository '{repo_file_name}' updated successfully.")
     except Exception as e:
         st.error(f"Failed to write repo JSON: {e}")
+        return False
+    return True

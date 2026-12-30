@@ -21,6 +21,10 @@ GCS mode (no repository): changes apply to the bucket immediately.
 - delete: every object under `<id>/`. There is no undo, because the bucket has no versioning.
 - rename: not available. A workspace's name is its folder (decision 2026-12-28, v1).
 
+A delete also removes the workspace's entry in `access.json` (GitHub: in the same commit), so a new
+workspace with that id does not open to the old members. Changes of the access list itself are
+requested by `access_admin`; they count as waiting requests here too.
+
 `default` can never be created, renamed or deleted. Every function returns a dict:
 {"ok": bool, "message": str, "url": PR link or None, "applied": True when the change is already live}.
 """
@@ -34,9 +38,13 @@ import requests
 
 from datetime import datetime, timezone
 
+from helpers import access_store, audit, authz
+from helpers.access_model import AccessListError, parse_access
 from helpers.workspace import (DEFAULT_WORKSPACE, MAX_LABEL_LENGTH, WORKSPACE_PATTERN, join_path,
                                workspace_entries)
 
+# Their `<id>/...` branches are the technical ones, so members could never save anywhere.
+RESERVED_IDS = ("workspace", "access")
 BRANCH_PREFIX = "workspace/"
 ACTIONS = ("create", "rename", "delete")
 _ACTIONS_RE = "|".join(ACTIONS)
@@ -44,6 +52,12 @@ _ACTIONS_RE = "|".join(ACTIONS)
 # recognised so that a request opened by the first version is not missed.
 _BRANCH_RE = re.compile(rf"{BRANCH_PREFIX}({_ACTIONS_RE})/({WORKSPACE_PATTERN.pattern})/(\d{{8}}-\d{{6}})")
 _LEGACY_BRANCH_RE = re.compile(rf"{BRANCH_PREFIX}({_ACTIONS_RE})-({WORKSPACE_PATTERN.pattern})")
+# Requests of `access_admin`: the branch says only that access changes, the title says for whom.
+ACCESS_PREFIX = "access/"
+ACCESS_TITLE = "Update access for "
+ADMINS_TITLE = "Update access admins"
+_ACCESS_BRANCH_RE = re.compile(rf"{ACCESS_PREFIX}\d{{8}}-\d{{6}}")
+_CHANGE_LINE_RE = re.compile(r"^(Added|Removed): (.*)$", re.MULTILINE)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -59,10 +73,17 @@ def check_id(ws_id: Any) -> Optional[str]:
         return "Enter a workspace id."
     if ws_id == DEFAULT_WORKSPACE:
         return "`default` already exists and is reserved."
+    if ws_id in RESERVED_IDS:
+        return f"`{ws_id}` is reserved. Choose another id."
     if not WORKSPACE_PATTERN.fullmatch(ws_id):
         return ("The id may contain lowercase letters, digits, `-` and `_`, must start with a letter "
                 "or digit and be at most 63 characters long.")
     return None
+
+
+def _unknown_id(ws_id: Any) -> bool:
+    """For rename and delete: an existing workspace may carry a name that is reserved now."""
+    return not isinstance(ws_id, str) or not WORKSPACE_PATTERN.fullmatch(ws_id)
 
 
 def clean_name(name: Any) -> Tuple[Optional[str], Optional[str]]:
@@ -86,6 +107,25 @@ def parse_branch(ref: str) -> Optional[Tuple[str, str]]:
     """('create'|'rename'|'delete', id) for a workspace request branch, else None."""
     m = _BRANCH_RE.fullmatch(ref or "") or _LEGACY_BRANCH_RE.fullmatch(ref or "")
     return (m.group(1), m.group(2)) if m else None
+
+
+def old_access_message(ws_id: str) -> str:
+    """An entry left in `access.json` (added by hand, or before deletes removed it) would open a new
+    workspace with the same id to those people at once."""
+    return (f"`{ws_id}` still has an entry in the access list, so the people on it could open a new "
+            f"workspace with this id at once. Remove `{ws_id}` from `access.json` or choose another id.")
+
+
+def _old_access_problem(ws_id: str, content: Optional[bytes]) -> Optional[str]:
+    """`content` is a fresh read of `access.json`, None when there is no such file."""
+    if content is None:
+        return None
+    try:
+        access = parse_access(content)
+    except AccessListError:
+        return (f"`access.json` is broken, so we cannot check who would get access to `{ws_id}`. "
+                "Fix the file, then try again.")
+    return old_access_message(ws_id) if ws_id in access.workspaces else None
 
 
 # --------------------------------------------------------------------------- GitHub helpers
@@ -162,8 +202,26 @@ def _workspaces_file_content(ws_file: Optional[Dict[str, Any]], entries: List[Di
     return _json_text(out)
 
 
+# The first line of a create request's description (written in `_github_create`).
+_CREATE_BODY_RE = re.compile(r"Creates the workspace \*\*(.+?)\*\* \(`")
+
+
+def _access_request(pr: Dict[str, Any]) -> Dict[str, Any]:
+    """`id` is the workspace, None for a change of the admins (or a title somebody has edited)."""
+    title = pr.get("title") or ""
+    target = title[len(ACCESS_TITLE):] if title.startswith(ACCESS_TITLE) else ""
+    request = {"action": "access", "id": target if WORKSPACE_PATTERN.fullmatch(target) else None,
+               "title": title, "url": pr.get("html_url"), "number": pr.get("number"),
+               "added": [], "removed": []}
+    for kind, entries in _CHANGE_LINE_RE.findall((pr.get("body") or "").replace("\r", "")):
+        request[kind.lower()] = re.findall(r"`([^`]+)`", entries)
+    return request
+
+
 def pending_requests() -> List[Dict[str, Any]]:
-    """Open pull requests made by this module: [{action, id, title, url, number}]."""
+    """Open pull requests made by this module: [{action, id, title, url, number}], plus the
+    display `name` for a new workspace when its description still says it. Also those of
+    `access_admin` (action "access", with `added` and `removed`)."""
     gh = _gh()
     if not gh.is_configured():
         return []
@@ -171,22 +229,29 @@ def pending_requests() -> List[Dict[str, Any]]:
     while True:
         batch = _call("GET", "pulls", params={"state": "open", "per_page": 100, "page": page}).json()
         for pr in batch:
+            if _ACCESS_BRANCH_RE.fullmatch(pr.get("head", {}).get("ref", "")):
+                out.append(_access_request(pr))
+                continue
             parsed = parse_branch(pr.get("head", {}).get("ref", ""))
             if parsed:
-                out.append({"action": parsed[0], "id": parsed[1], "title": pr.get("title", ""),
-                            "url": pr.get("html_url"), "number": pr.get("number")})
+                request = {"action": parsed[0], "id": parsed[1], "title": pr.get("title", ""),
+                           "url": pr.get("html_url"), "number": pr.get("number")}
+                named = _CREATE_BODY_RE.match(pr.get("body") or "") if parsed[0] == "create" else None
+                if named:
+                    request["name"] = named.group(1)[:MAX_LABEL_LENGTH]
+                out.append(request)
         if len(batch) < 100:
             return out
         page += 1
 
 
 def _open_request(action: str, ws_id: str, changes: List[Dict[str, Any]], snap: Dict[str, Any],
-                  title: str, body: str) -> Dict[str, Any]:
+                  title: str, body: str, branch: Optional[str] = None) -> Dict[str, Any]:
     """One commit with `changes` on top of the base head, a new branch and a pull request."""
     gh = _gh()
-    branch = branch_for(action, ws_id)
+    branch = branch or branch_for(action, ws_id)
     tree = _call("POST", "git/trees", json={"base_tree": snap["tree"], "tree": changes}).json()["sha"]
-    commit = _call("POST", "git/commits", json={"message": title, "tree": tree, "parents": [snap["head"]]}).json()["sha"]
+    commit = _call("POST", "git/commits", json={"message": audit.commit_message(title), "tree": tree, "parents": [snap["head"]]}).json()["sha"]
     try:
         _call("POST", "git/refs", json={"ref": f"refs/heads/{branch}", "sha": commit})
     except requests.exceptions.HTTPError as e:
@@ -194,6 +259,7 @@ def _open_request(action: str, ws_id: str, changes: List[Dict[str, Any]], snap: 
             # Branch names carry a timestamp, so this is a second click within the same second.
             return _done(False, "The request could not be sent. Try again in a moment.")
         raise
+    body = f"{body}\n\n{audit.trailer()}"
     try:
         pr = _call("POST", "pulls", json={"title": title, "body": body, "head": branch,
                                           "base": gh.DEFAULT_BRANCH}).json()
@@ -213,7 +279,7 @@ def _open_request(action: str, ws_id: str, changes: List[Dict[str, Any]], snap: 
     older = sorted((r for r in others if (r["number"] or 0) < (pr.get("number") or 0)), key=lambda r: r["number"])
     if older:
         _withdraw(pr.get("number"), branch)
-        return _done(False, f"Another workspace request was sent at the same moment and is waiting for approval: "
+        return _done(False, f"Another request was sent at the same moment and is waiting for approval: "
                             f"{older[0]['url']}. Yours was withdrawn; send it again once that one is approved or closed.")
     return _done(True, "Request sent for approval. The change applies once it is approved in GitHub.",
                  url=pr.get("html_url"))
@@ -229,17 +295,22 @@ def _withdraw(number: Optional[int], branch: str) -> None:
             pass
 
 
-def _blocked_by_pending(ws_id: str) -> Optional[str]:
-    """Why a new request cannot be sent while another one waits, or None (one request at a time)."""
+def _blocked_by_pending(ws_id: Optional[str] = None) -> Optional[str]:
+    """Why a new request cannot be sent while another one waits, or None (one request at a time,
+    workspace and access requests alike)."""
     pending = pending_requests()
     for req in pending:
-        if req["id"] == ws_id:
+        if ws_id and req["id"] == ws_id and req["action"] != "access":
             return f"A request for `{ws_id}` is already waiting for approval: {req['url']}"
-    if pending:
-        req = pending[0]
-        return (f"Another workspace request ({req['action']} `{req['id']}`) is waiting for approval: "
-                f"{req['url']}. Approve or close it first.")
-    return None
+    if not pending:
+        return None
+    req = pending[0]
+    if req["action"] == "access":
+        what = f"`{req['id']}`" if req["id"] else "the admins"
+        return (f"A request to change access for {what} is waiting for approval: {req['url']}. "
+                "Approve or close it first.")
+    return (f"Another workspace request ({req['action']} `{req['id']}`) is waiting for approval: "
+            f"{req['url']}. Approve or close it first.")
 
 
 # --------------------------------------------------------------------------- GitHub operations
@@ -252,6 +323,13 @@ def _github_create(ws_id: str, name: str, copy_default: bool) -> Dict[str, Any]:
     if any(isinstance(e, dict) and e.get("id") == ws_id for e in entries) or \
             any(p.startswith(folder + "/") for p in snap["files"]):
         return _done(False, f"A workspace `{ws_id}` already exists.")
+    access_file = snap["files"].get(access_store.ACCESS_FILE)
+    content = None
+    if access_file:
+        content = base64.b64decode(_call("GET", f"git/blobs/{access_file['sha']}").json()["content"])
+    problem = _old_access_problem(ws_id, content)
+    if problem:
+        return _done(False, problem)
     pending = _blocked_by_pending(ws_id)
     if pending:
         return _done(False, pending)
@@ -323,7 +401,17 @@ def _github_delete(ws_id: str) -> Dict[str, Any]:
     # What the validator uses: JSON files directly in the folder, the registry excluded.
     schemas = sum(1 for p in files if p.endswith(".json") and "/" not in p[len(folder) + 1:]
                   and not p.endswith("/repo.json"))
+    access_note = ""
+    access_file = snap["files"].get(access_store.ACCESS_FILE)
+    if access_file:
+        from helpers import access_admin
+        content = base64.b64decode(_call("GET", f"git/blobs/{access_file['sha']}").json()["content"])
+        text = access_admin.without_workspace(content, ws_id)
+        if text is not None:
+            changes.append({"path": access_store.ACCESS_FILE, "mode": "100644", "type": "blob", "content": text})
+            access_note = f"It also removes the access list entry of `{ws_id}` in `access.json`.\n\n"
     body = (f"Deletes the workspace `{ws_id}` and its {schemas} schema{'' if schemas == 1 else 's'}.\n\n"
+            f"{access_note}"
             f"After approval, events sent to `/eventsValidator/{ws_id}` are rejected and the sync removes "
             f"the workspace from the validator. Its past results stay in the Validation Report data.\n\n"
             f"**Merge no other changes to `{ws_id}` before this request:** it deletes the files that existed "
@@ -346,6 +434,10 @@ def _gcs_create(ws_id: str, copy_default: bool) -> Dict[str, Any]:
     from helpers import gcp
     if ws_id in gcp.listWorkspaceFolders():
         return _done(False, f"A workspace `{ws_id}` already exists.")
+    found = access_store.read_file()  # a failed read raises: nothing is created unchecked
+    problem = _old_access_problem(ws_id, found[0] if found else None)
+    if problem:
+        return _done(False, problem)
     bucket = _bucket()
     written: List[str] = []
     copied = 0
@@ -356,12 +448,18 @@ def _gcs_create(ws_id: str, copy_default: bool) -> Dict[str, Any]:
                     target = f"{ws_id}/{blob.name}"
                     bucket.copy_blob(blob, bucket, target)
                     written.append(target)
+                    copy = bucket.blob(target)
+                    copy.metadata = audit.blob_metadata()  # a copy keeps the source's signature
+                    copy.patch()
+                    audit.log("schema.write", ws_id, True, object=target)
                     copied += 1
         repo_name = f"{ws_id}/{gcp.repo_file_name}"
         repo_blob = bucket.blob(repo_name)
         if not repo_blob.exists():  # already there when the copy brought default's registry
+            repo_blob.metadata = audit.blob_metadata()
             repo_blob.upload_from_string("{}", content_type="application/json")
             written.append(repo_name)
+            audit.log("schema.write", ws_id, True, object=repo_name)
     except Exception:
         # No half-built workspace: it would look live and block a retry ("already exists").
         for name in written:
@@ -383,16 +481,42 @@ def _gcs_delete(ws_id: str) -> Dict[str, Any]:
     # Schemas first, the registry last: if this stops halfway, what is left still has its registry,
     # and running the delete again finishes the job (the remaining files are still listed).
     registry = f"{ws_id}/{gcp.repo_file_name}"
+    # The access entry goes first: if that fails, nothing has been deleted yet, and a delete that
+    # stops halfway leaves a workspace that only admins can open.
+    _gcs_remove_access(ws_id)
     blobs.sort(key=lambda b: b.name == registry)
     done = 0
     try:
         for blob in blobs:
             blob.delete()
+            audit.log("schema.delete", ws_id, True, object=blob.name)
             done += 1
     except Exception as e:  # noqa: BLE001
         return _done(False, f"Deleted {done} of {len(blobs)} files of `{ws_id}`, then it failed ({e}). "
                             f"Run the delete again to finish.")
     return _done(True, f"Workspace `{ws_id}` deleted ({len(blobs)} files).", applied=True)
+
+
+def _gcs_remove_access(ws_id: str) -> None:
+    from helpers import access_admin
+    try:
+        found = access_store.read_file()
+    except AccessListError:
+        return  # not a usable file: left alone, `create_workspace` refuses what it cannot check
+    text = access_admin.without_workspace(found[0] if found else None, ws_id)
+    if text is None:
+        return
+    try:
+        access_admin.write_gcs(text, found)
+    except Exception as e:
+        audit.log(authz.MEMBERS_EDIT, ws_id, False)
+        if access_admin.is_conflict(e):
+            raise RuntimeError("someone else changed the access list at the same moment, so nothing "
+                               "was deleted. Try again") from e
+        raise
+    finally:
+        access_store.invalidate()
+    audit.log(authz.MEMBERS_EDIT, ws_id, True, reason="workspace deleted")
 
 
 # --------------------------------------------------------------------------- public API
@@ -403,6 +527,9 @@ def _github_mode() -> bool:
 
 
 def create_workspace(ws_id: str, name: str, copy_default: bool = False) -> Dict[str, Any]:
+    refusal = authz.require(authz.WORKSPACE_CREATE)
+    if refusal:
+        return _done(False, refusal)
     problem = check_id(ws_id)
     if problem:
         return _done(False, problem)
@@ -412,15 +539,22 @@ def create_workspace(ws_id: str, name: str, copy_default: bool = False) -> Dict[
             if problem:
                 return _done(False, problem)
             return _github_create(ws_id, name, copy_default)
-        return _gcs_create(ws_id, copy_default)
+        result = _gcs_create(ws_id, copy_default)
+        audit.log("workspace.create", ws_id, result["ok"])
+        return result
     except Exception as e:  # noqa: BLE001 - reported to the admin, never raised into the page
+        if not _github_mode():
+            audit.log("workspace.create", ws_id, False)
         return _error(e, "create the workspace")
 
 
 def rename_workspace(ws_id: str, name: str) -> Dict[str, Any]:
+    refusal = authz.require(authz.WORKSPACE_RENAME)
+    if refusal:
+        return _done(False, refusal)
     if ws_id == DEFAULT_WORKSPACE:
         return _done(False, "`default` cannot be renamed.")
-    if check_id(ws_id):
+    if _unknown_id(ws_id):
         return _done(False, f"There is no workspace `{ws_id}`.")
     if not _github_mode():
         return _done(False, "Renaming is not available in this installation: a workspace's name is its folder.")
@@ -435,13 +569,22 @@ def rename_workspace(ws_id: str, name: str) -> Dict[str, Any]:
 
 def delete_workspace(ws_id: str, confirm_id: str) -> Dict[str, Any]:
     """`confirm_id` must be the id typed again by the admin."""
+    refusal = authz.require(authz.WORKSPACE_DELETE)
+    if refusal:
+        return _done(False, refusal)
     if ws_id == DEFAULT_WORKSPACE:
         return _done(False, "`default` cannot be deleted.")
-    if check_id(ws_id):
+    if _unknown_id(ws_id):
         return _done(False, f"There is no workspace `{ws_id}`.")
     if confirm_id != ws_id:
         return _done(False, f"Type `{ws_id}` to confirm.")
     try:
-        return _github_delete(ws_id) if _github_mode() else _gcs_delete(ws_id)
+        if _github_mode():
+            return _github_delete(ws_id)
+        result = _gcs_delete(ws_id)
+        audit.log("workspace.delete", ws_id, result["ok"])
+        return result
     except Exception as e:  # noqa: BLE001
+        if not _github_mode():
+            audit.log("workspace.delete", ws_id, False)
         return _error(e, "delete the workspace")

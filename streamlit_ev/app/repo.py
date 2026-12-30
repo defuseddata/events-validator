@@ -4,6 +4,7 @@ import json
 import os
 import copy
 from helpers.storage import (
+    access_refusal,
     read_repo,
     write_repo,
     read_schemas_parallel,
@@ -497,11 +498,12 @@ def newParamBuilder(param_id):
 
     st.markdown("---")
     # SAVE PARAMETER
-    default_branch_blocked = direct_default_branch_save_blocked()
-    if default_branch_blocked:
-        st.warning(DEFAULT_BRANCH_BLOCKED_MESSAGE)
-    if st.button("Save All Parameters", type="primary", disabled=default_branch_blocked):
-        repo = st.session_state.get("repo", {})
+    blocked = DEFAULT_BRANCH_BLOCKED_MESSAGE if direct_default_branch_save_blocked() else access_refusal()
+    if blocked:
+        st.warning(blocked)
+    if st.button("Save All Parameters", type="primary", disabled=bool(blocked)):
+        # A copy: the session changes only once the file is written, so a failed save can be retried.
+        repo = dict(st.session_state.get("repo", {}))
         saved_count = 0
         errors = []
 
@@ -580,8 +582,11 @@ def newParamBuilder(param_id):
                 st.error(err)
         
         if saved_count > 0:
+            saved, message = write_repo(repo, commit_message="Add new parameters")
+            if not saved:
+                st.error(f"Failed to save repository: {message}")
+                st.stop()
             st.session_state.repo = repo
-            write_repo(repo, commit_message="Add new parameters")
             st.success(f"Successfully added {saved_count} parameters.")
             # Clear bulk params
             st.session_state.bulk_params = {}
@@ -691,14 +696,14 @@ def confirm_update_dialog(full_schema_map, param_name):
             st.rerun()
             
     with col2:
-        default_branch_blocked = direct_default_branch_save_blocked()
-        if default_branch_blocked:
-            st.warning(DEFAULT_BRANCH_BLOCKED_MESSAGE)
-        if st.button("Confirm & Update", type="primary", disabled=default_branch_blocked):
+        blocked = DEFAULT_BRANCH_BLOCKED_MESSAGE if direct_default_branch_save_blocked() else access_refusal()
+        if blocked:
+            st.warning(blocked)
+        if st.button("Confirm & Update", type="primary", disabled=bool(blocked)):
             # 1. Update Selected Schemas on GCP
             updates_only = {name: full_schema_map[name]["new"] for name in selected_schemas}
             
-            success_count = 0
+            success_count, errors = 0, []
             if updates_only:
                 success, errors = apply_updates(updates_only)
                 success_count = success
@@ -707,8 +712,18 @@ def confirm_update_dialog(full_schema_map, param_name):
                 
             # 2. Update Local Repo (Atomic Commit)
             if draft_data:
-                st.session_state.repo[param_name] = draft_data
-                write_repo(st.session_state.repo, commit_message="Update parameter")
+                repo_after = {**st.session_state.repo, param_name: draft_data}
+                saved, message = write_repo(repo_after, commit_message="Update parameter")
+                if not saved:
+                    st.error(f"Failed to save repository: {message}")
+                    if success_count:
+                        st.warning(f"{success_count} schema(s) were already updated, but the parameter "
+                                   "was not saved. Select Confirm & Update to try again.")
+                        # The Explorer must show what is stored now. The pending update stays for a retry.
+                        sync_explorer_cache({n: s for n, s in updates_only.items()
+                                             if not any(e.startswith(f"{n}: ") for e in errors)})
+                    st.stop()
+                st.session_state.repo = repo_after
                 st.toast("Repository updated.")
 
             if success_count > 0:
@@ -897,9 +912,10 @@ def edit_param_dialog(param_name):
         st.info(f"💡 Type changed from `{current_type}` to `{new_type}`.")
 
     default_branch_blocked = direct_default_branch_save_blocked()
-    if default_branch_blocked:
-        st.warning(DEFAULT_BRANCH_BLOCKED_MESSAGE)
-    if st.button("Save", disabled=default_branch_blocked):
+    blocked = DEFAULT_BRANCH_BLOCKED_MESSAGE if direct_default_branch_save_blocked() else access_refusal()
+    if blocked:
+        st.warning(blocked)
+    if st.button("Save", disabled=bool(blocked)):
         if new_type == "number" and mode == "Fixed Value":
              if isinstance(new_value, str) and new_value.strip() != "":
                  try: float(new_value)
@@ -1012,8 +1028,12 @@ def edit_param_dialog(param_name):
                 del st.session_state[nested_state_key]
             st.rerun()
         else:
-            st.session_state.repo[param_name] = draft_param_data
-            write_repo(st.session_state.repo, commit_message="Update parameter")
+            repo_after = {**st.session_state.repo, param_name: draft_param_data}
+            saved, message = write_repo(repo_after, commit_message="Update parameter")
+            if not saved:
+                st.error(f"Failed to save repository: {message}")
+                st.stop()
+            st.session_state.repo = repo_after
             st.toast(f"Parameter '{param_name}' updated.")
             
             # GRANULAR CACHE SYNC (No schemas updated, but health might be affected) 🧠

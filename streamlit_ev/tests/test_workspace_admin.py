@@ -456,6 +456,7 @@ class GcsTests(unittest.TestCase):
         self.objects = {"purchase.json": "{}", "repo.json": "{}", "notes.txt": "x",
                         "demo-a/repo.json": "{}", "demo-a/login.json": "{}"}
         bucket = MagicMock()
+        bucket.get_blob.return_value = None  # no access list
 
         def blob_obj(name):
             b = MagicMock()

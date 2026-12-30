@@ -19,6 +19,7 @@ from typing import Optional, Dict, List, Any, Tuple
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
+from helpers import audit, authz
 from helpers.workspace import join_path, get_current_workspace, reset_session_caches, WorkspaceListError
 
 load_dotenv()
@@ -377,6 +378,10 @@ def write_schema(
     Returns:
         Tuple of (success: bool, message: str).
     """
+    refusal = authz.write_refusal(branch)
+    if refusal:
+        return False, refusal
+
     if not is_configured():
         return False, "GitHub integration not configured"
 
@@ -406,7 +411,7 @@ def write_schema(
 
     # Prepare request body
     body = {
-        "message": commit_message or f"Update {schema_name}",
+        "message": audit.commit_message(commit_message or f"Update {schema_name}"),
         "content": encoded_content,
         "branch": branch,
     }
@@ -445,6 +450,10 @@ def write_repo_json(
     Returns:
         Tuple of (success: bool, message: str).
     """
+    refusal = authz.write_refusal(branch)
+    if refusal:
+        return False, refusal
+
     if not is_configured():
         return False, "GitHub integration not configured"
 
@@ -463,7 +472,7 @@ def write_repo_json(
 
     # Prepare request body
     body = {
-        "message": commit_message or "Update repo.json",
+        "message": audit.commit_message(commit_message or "Update repo.json"),
         "content": encoded_content,
         "branch": branch,
     }
@@ -529,6 +538,10 @@ def create_branch(new_branch: str, from_branch: str = DEFAULT_BRANCH) -> Tuple[b
     Returns:
         Tuple of (success: bool, message: str).
     """
+    refusal = authz.new_branch_refusal(new_branch, from_branch)
+    if refusal:
+        return False, refusal
+
     if not is_configured():
         return False, "GitHub integration not configured"
 
@@ -580,6 +593,10 @@ def create_pull_request(
     Returns:
         Tuple of (success: bool, message: str, pr_url: Optional[str]).
     """
+    refusal = authz.write_refusal(head_branch)
+    if refusal:
+        return False, refusal, None
+
     if not is_configured():
         return False, "GitHub integration not configured", None
 
@@ -590,7 +607,7 @@ def create_pull_request(
 
     pr_body = {
         "title": title,
-        "body": body,
+        "body": f"{body}\n\n{audit.trailer()}" if body else audit.trailer(),
         "head": head_branch,
         "base": base_branch,
     }

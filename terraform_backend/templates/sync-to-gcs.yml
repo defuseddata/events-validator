@@ -14,6 +14,8 @@ on:
       # The UI's workspace list. A rename request changes only this file, and without this path the
       # "Validate Schemas" check (required when branch protection is on) would never run on it.
       - 'workspaces.json'
+      # The UI's access lists: an access change request touches only this file.
+      - 'access.json'
   workflow_dispatch:
     inputs:
       force_sync:
@@ -102,6 +104,143 @@ jobs:
               fail(msg)
           print(f"workspaces.json: {len(seen)} workspace(s), {len(errors)} problem(s)")
           sys.exit(1 if errors else 0)
+          PY
+
+      - name: Check access.json
+        run: |
+          # The UI's access lists, at the repository root (never synced). With access control on, a
+          # broken file locks everybody but the break-glass admins out of the UI. The rules are those of
+          # the UI (streamlit_ev/app/helpers/access_model.py); a test there runs both on the same cases.
+          [ -f access.json ] || { echo "No access.json: access lists are not set up."; exit 0; }
+          python3 - <<'PY'
+          import json, re, sys, unicodedata
+          ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+          MAX_BYTES, MAX_EMAIL = 200_000, 254
+          PUBLIC_DOMAINS = {"gmail.com", "googlemail.com"}
+
+          def command(kind, msg):
+              # One workflow command per message: % and line breaks must not start another one.
+              msg = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::{kind} file=access.json::{msg}")
+
+          def stop(msg):
+              command("error", msg)
+              sys.exit(1)
+
+          def shown(value):
+              text = ascii(value)
+              return text if len(text) <= 80 else text[:77] + "..."
+
+          def email_problem(value):
+              if not isinstance(value, str):
+                  return f"{shown(value)} is not an email address"
+              address = value.strip()
+              bad = f"{shown(address)} is not a complete email address"
+              # ASCII only, checked before lower(): some other letters lower-case into ASCII ones.
+              if not address.isascii() or len(address) > MAX_EMAIL or address.count("@") != 1:
+                  return bad
+              if any(c.isspace() or c in ",:/*" or unicodedata.category(c).startswith("C") for c in address):
+                  return bad
+              local, domain = address.split("@")
+              labels = domain.split(".")
+              if not local or len(labels) < 2 or not all(labels):
+                  return bad
+              return None
+
+          def entry_problem(value, admin):
+              if not isinstance(value, str) or not value.isascii():
+                  return email_problem(value)
+              entry = value.strip().lower()
+              if entry.startswith("group:"):
+                  return "groups are not supported yet, list people one by one"
+              if entry.startswith("*@"):
+                  if admin:
+                      return f"an admin must be a person, not a whole domain: {shown(entry)}"
+                  domain = entry[2:]
+                  if email_problem("x@" + domain):
+                      return f"{shown(entry)} is not a complete domain"
+                  if domain in PUBLIC_DOMAINS:
+                      return "a whole public email domain cannot be listed"
+                  return None
+              return email_problem(value)
+
+          def no_duplicate_keys(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      stop(f"the key {shown(key)} appears twice")
+                  result[key] = value
+              return result
+
+          def wrong_keys(data, expected):
+              if not isinstance(data, dict):
+                  return "must be an object"
+              if set(data) - expected:
+                  return f"has an unknown key {shown(sorted(set(data) - expected)[0])}"
+              if expected - set(data):
+                  return f"has no {shown(sorted(expected - set(data))[0])}"
+              return None
+
+          errors = []
+
+          def check_entries(value, where, admin=False):
+              if not isinstance(value, list):
+                  errors.append(f"{where} must be a list")
+                  return
+              for n, item in enumerate(value, 1):
+                  problem = entry_problem(item, admin)
+                  if problem:
+                      errors.append(f"{where}, entry {n}: {problem}")
+
+          try:
+              with open("access.json", "rb") as f:
+                  raw = f.read(MAX_BYTES + 1)
+              if len(raw) > MAX_BYTES:
+                  stop(f"the file is larger than {MAX_BYTES // 1000} kB")
+              data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys)
+          except (ValueError, RecursionError) as e:  # bad JSON, bad UTF-8
+              line = f" (line {e.lineno})" if isinstance(e, json.JSONDecodeError) else ""
+              stop(f"not valid JSON{line}")
+
+          if not isinstance(data, dict):
+              stop("the file must be an object")
+          if type(data.get("version")) is not int or data["version"] != 1:  # True == 1, hence the type
+              stop("`version` must be 1")
+          problem = wrong_keys(data, {"version", "admins", "workspaces"})
+          if problem:
+              stop(f"the file {problem}")
+          check_entries(data["admins"], "`admins`", admin=True)
+          if data["admins"] == []:
+              errors.append("`admins` must not be empty")
+          workspaces = data["workspaces"]
+          if not isinstance(workspaces, dict):
+              errors.append("`workspaces` must be an object")
+              workspaces = {}
+          for ws, value in workspaces.items():
+              if ws != "default" and not ID.fullmatch(ws):
+                  errors.append(f"{shown(ws)} is not a valid workspace id")
+                  continue
+              problem = wrong_keys(value, {"members"})
+              if problem:
+                  errors.append(f"workspace {ws} {problem}")
+              else:
+                  check_entries(value["members"], f"workspace {ws}")
+          for msg in errors[:20]:
+              command("error", msg)
+          if errors:
+              print(f"access.json: {len(errors)} problem(s)")
+              sys.exit(1)
+
+          # A list for a workspace that does not exist is only worth a warning.
+          known = {"default"}
+          try:
+              with open("workspaces.json", encoding="utf-8") as f:
+                  known |= {entry["id"] for entry in json.load(f)["workspaces"]}
+          except FileNotFoundError:
+              pass
+          for ws in sorted(set(workspaces) - known):
+              command("warning", f"workspace {ws} is not listed in workspaces.json")
+          print(f"access.json: {len(workspaces)} workspace list(s), 0 problem(s)")
           PY
 
       - name: Flag files in nested folders

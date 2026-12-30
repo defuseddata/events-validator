@@ -51,6 +51,8 @@ graph TD
 *   **API Gateway Secured**: Protected by API Keys with automated managed service activation.
 *   **Fully Automated**: One-click deployment with built-in propagation delays for stability.
 *   **GA4 Ready**: Pre-loaded with 35 recommended GA4 event schemas and a master parameter repository.
+*   **Workspaces**: Separate schema sets (for example one per website or app) in one installation, each with its own endpoint. See [Workspaces](#-workspaces).
+*   **Access Lists (UI)**: Optionally limit what each person can see and change in the web app. See [Access Control](#-access-control).
 
 ## 🏷️ Sample GTM Setup
 
@@ -486,6 +488,92 @@ Before deploying to the cloud, you **must** configure the following using Google
 - **Auto-Sync**: Propagate changes from the Repo to all GCS schemas with one click.
 - **Health Checks**: Automatically detect when GCS schemas are out of sync with your repository.
 - **Direct IAP Integration**: Secure access using Google's native Cloud Run authentication (Preview).
+
+---
+
+## 🗂 Workspaces
+
+A workspace is a separate set of schemas and its own parameter repository within one installation, for example one per website or app. The `default` workspace always exists and works as before.
+
+| Workspace | Repository (GitHub mode) | Bucket | Endpoint |
+| :--- | :--- | :--- | :--- |
+| `default` | `schemas/*.json` | bucket root | `/eventsValidator` |
+| `<ws>` | `schemas/<ws>/*.json` | `<ws>/` | `/eventsValidator/<ws>` |
+
+All endpoints use the same API key. You create, rename and delete workspaces on the **Admin** page of the UI.
+
+*   **Id**: lowercase letters, digits, `-` and `_`, starting with a letter or digit, at most 63 characters (`[a-z0-9][a-z0-9_-]{0,62}`). `default`, `workspace` and `access` are reserved. The id is part of the endpoint and never changes.
+*   **GitHub mode**: the list of workspaces, with their display names, is in `workspaces.json` in the repository root. Create, rename and delete are pull requests; they take effect when merged. One request can wait at a time. A folder added by hand appears in the UI only once it is listed in `workspaces.json`.
+*   **Without GitHub (GCS mode)**: the workspaces are the folders in the bucket, so there are no display names and no rename. Changes and saves are **live immediately**. There is no history and no undo (including a deleted workspace), unless you turn on object versioning on the bucket yourself.
+
+### Branch names (GitHub mode)
+
+Working branches start with the workspace id: `<ws>/<name>`, for example `demo-a/new-checkout-event`. With access control enforced, members can create branches and save only under the prefix of their workspace, and see only those branches and the default branch. Admins can use any branch; a branch without a workspace prefix is for admins only. With access control off, the prefix is only suggested. Branches starting with `workspace/` and `access/` hold admin requests and cannot be saved to. The prefix does not protect members of the same workspace from each other.
+
+---
+
+## 🔐 Access Control
+
+Identity-Aware Proxy (IAP) stays the gate: it decides who can sign in to the web app at all (`authorized_users` in `terraform_ui/terraform.tfvars`). Access lists add a second level inside the app: who can open which workspace.
+
+**Roles**
+*   **Admin**: everything in every workspace, including the access lists and creating and deleting workspaces.
+*   **Member**: views, edits and saves the schemas of the workspaces they are listed in.
+
+**Setting** (`terraform_ui/terraform.tfvars`, then `terraform apply`)
+
+| Variable | Meaning |
+| :--- | :--- |
+| `access_control` | `"off"` (default): everyone who can sign in can open and change everything. `"enforced"`: the access lists apply. |
+| `break_glass_admins` | Addresses that are always admins, also when the list is missing or broken. They cannot be changed in the UI. Required with `enforced`, and each must also be in `authorized_users`. |
+
+With `enforced`, the app identifies people by the signed IAP token. If the list cannot be read, the app uses the last copy for at most 5 minutes and then lets only break-glass admins in. Before you turn it on, check that you can sign in and that the app recognises you (IAP audience); if it does not, set `access_control = "off"` and apply again.
+
+**The list: `access.json`**
+
+In GitHub mode it is in the repository root (read from the default branch; the UI changes it through a pull request). In GCS mode it is `_access/access.json` in the bucket (changes apply immediately; previous versions are kept in `_access/history/`). The installer creates it once, with the first admin, and never overwrites it.
+
+```json
+{
+  "version": 1,
+  "admins": ["admin@example.com"],
+  "workspaces": {
+    "default": { "members": [] },
+    "demo-a": { "members": ["anna@example.com", "*@agency.example.com"] }
+  }
+}
+```
+
+*   `admins` needs at least one complete address. A workspace without an entry, or with no members, is for admins only.
+*   `members` takes complete addresses or `*@domain` (that exact domain, no subdomains). A `*@domain` entry matches only accounts managed by Google Workspace or Cloud Identity for that domain (the `hd` claim of the sign-in); list other people one by one. Public domains (`gmail.com`, `googlemail.com`) and groups are refused.
+*   Addresses are ASCII. Unknown or repeated keys and any invalid entry make the whole file invalid. In GitHub mode the "Validate Schemas" check verifies it on pull requests.
+
+**What access lists protect.** Access lists control what people can see and change **inside the Events Validator web app**. They do not protect data reached any other way: BigQuery, Looker Studio reports, the Google Cloud console, the storage bucket, the GitHub schema repository, or the validation endpoint (anyone with the API key can send events to any workspace). The app's own service account can read and write every workspace. If two clients must be strictly isolated, use separate installations.
+
+**Adding a person takes two steps.** The operator gives them sign-in access (IAP, in Terraform). An admin then adds them to a workspace in the Admin page.
+
+**Personal data.** In GitHub mode the lists, with email addresses, are stored in the schema repository and its history.
+
+**Who changed what.** Commits made by the UI carry a `Changed-by: <email>` line (the Git author remains the owner of the UI's token). In GCS mode, saved objects get `changed-by` / `changed-at` metadata and each change is written to Cloud Logging. When the person cannot be identified with access control off, the value is `unknown (access control off)`.
+
+### Protecting the schema repository (CODEOWNERS)
+
+Anyone with write access to the repository can change schemas and `access.json` without the UI. To require approval, add `.github/CODEOWNERS` to the schema repository yourself (the installer does not create it). Replace the organisation and teams with your own:
+
+```
+# the last matching line wins
+*                      @example-org/validator-admins
+/schemas/*             @example-org/validator-admins
+/schemas/demo-a/       @example-org/team-demo-a @example-org/validator-admins
+/access.json           @example-org/validator-admins
+/workspaces.json       @example-org/validator-admins
+/.github/              @example-org/validator-admins
+```
+
+*   Turn on for `main`: **Require a pull request**, **Require review from Code Owners**, **Require status checks** ("Validate Schemas") and **Do not allow bypassing the above settings**.
+*   For a **private repository this needs a paid GitHub plan** (Pro or Team; team owners require an organisation).
+*   Owners need write access; approval by any one of them is enough. Nobody can approve their own pull request, and the author of a UI pull request is the owner of the UI's token, so that account must not be the only approver.
+*   Add a line by hand after creating a workspace. CODEOWNERS (GitHub accounts) and `access.json` (email addresses) are independent.
 
 ---
 

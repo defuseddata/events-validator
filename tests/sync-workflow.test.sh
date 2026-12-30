@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# Tests for the "Sync changed files to GCS" step of terraform_backend/templates/sync-to-gcs.yml.
-# The step's script is taken from the template itself (so the tests follow the real text), the
+# Tests for the "Sync changed files to GCS" step and the access.json / workspaces.json checks of
+# terraform_backend/templates/sync-to-gcs.yml. The step's script is taken from the template itself (so the tests follow the real text), the
 # GitHub expressions are replaced with test values, and `gsutil` is a stub that keeps the bucket
 # in a local directory. Nothing here talks to GitHub or GCP. Needs ruby (YAML parsing).
 # Run: tests/sync-workflow.test.sh
@@ -231,6 +231,53 @@ check "default reported" 'echo "$OUT" | grep -q "entry 2: invalid workspace id \
 check "duplicate reported" 'echo "$OUT" | grep -q "entry 4: workspace id a is listed twice"'
 check "non-object reported" 'echo "$OUT" | grep -q "entry 5 is not an object"'
 check "empty name reported" 'echo "$OUT" | grep -q "entry 6: the name must be non-empty text"'
+
+# --- "Check access.json" (validate job) ------------------------------------------------------------
+# The full rule set is compared with the UI's parser in streamlit_ev/tests/test_ci_access_parity.py.
+ruby -ryaml -e '
+  wf = YAML.load_file(ARGV[0])
+  step = wf["jobs"]["validate"]["steps"].find { |s| s["name"] == "Check access.json" }
+  abort "step not found" unless step
+  print step["run"]
+' "$TEMPLATE" > "$T/access-step.sh" || exit 1
+# run_access <access.json | -> [workspaces.json]
+run_access() {
+  local dir; dir="$(mktemp -d "$T/access.XXXXXX")"
+  [ "$1" = "-" ] || printf '%s' "$1" > "$dir/access.json"
+  [ -z "${2:-}" ] || printf '%s' "$2" > "$dir/workspaces.json"
+  OUT="$(cd "$dir" && bash -eo pipefail "$T/access-step.sh" 2>&1)"; RC=$?
+}
+
+echo "an access change request (access.json only) triggers the checks on pull requests"
+check "access.json is a pull_request path" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit((wf[true] || wf[\"on\"])[\"pull_request\"][\"paths\"].include?(\"access.json\"))' \"$TEMPLATE\""
+
+echo "access.json: a valid file passes"
+run_access '{"version": 1, "admins": ["admin@example.com"], "workspaces": {"default": {"members": []}, "demo-a": {"members": ["a@example.com", "*@agency.example.com"]}}}' \
+           '{"workspaces": [{"id": "demo-a"}]}'
+check "exit 0, no warning" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "2 workspace list(s), 0 problem(s)" && ! echo "$OUT" | grep -q "::warning"'
+
+echo "access.json: no file passes"
+run_access -
+check "exit 0" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "access lists are not set up"'
+
+echo "access.json: a list for an unknown workspace is a warning only"
+run_access '{"version": 1, "admins": ["admin@example.com"], "workspaces": {"team-a": {"members": []}}}'
+check "exit 0 with a warning" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "::warning file=access.json::workspace team-a is not listed"'
+
+echo "access.json: bad files fail"
+run_access '{"version": 1,'
+check "broken JSON" '[ $RC -ne 0 ] && echo "$OUT" | grep -q "::error file=access.json::not valid JSON"'
+run_access '{"version": 1, "admins": [], "workspaces": {"Demo": {"members": []}, "demo-a": {"members": ["*@gmail.com", "bob"]}, "team-a": {"member": []}}}'
+check "fails" '[ $RC -ne 0 ]'
+check "empty admins reported" 'echo "$OUT" | grep -q "\`admins\` must not be empty"'
+check "bad id reported" 'echo "$OUT" | grep -q "is not a valid workspace id"'
+check "public domain reported" 'echo "$OUT" | grep -q "workspace demo-a, entry 1: a whole public email domain"'
+check "bad address reported" 'echo "$OUT" | grep -q "workspace demo-a, entry 2: .*not a complete email address"'
+check "typo key reported" 'echo "$OUT" | grep -q "workspace team-a has an unknown key"'
+run_access '{"version": 1, "admins": ["a@example.com"], "admins": ["b@example.com"], "workspaces": {}}'
+check "duplicate key" '[ $RC -ne 0 ] && echo "$OUT" | grep -q "appears twice"'
+run_access '{"version": 1, "admins": ["a\n::warning::x"], "workspaces": {}}'
+check "an entry cannot start another workflow command" '[ $RC -ne 0 ] && ! echo "$OUT" | grep -q "^::warning"'
 
 echo
 echo "passed: $PASS, failed: $FAIL"

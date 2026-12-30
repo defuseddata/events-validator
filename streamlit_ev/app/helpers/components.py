@@ -2,8 +2,11 @@
 Reusable UI components for the Events Validator application.
 """
 
+import re
 import streamlit as st
 from typing import Optional, Callable
+from helpers import authz, identity as identity_module
+from helpers.workspace import get_current_workspace
 from helpers.storage import (
     is_github_mode,
     list_branches,
@@ -37,6 +40,10 @@ def render_branch_selector(
         return
 
     branches = list_branches()
+    if authz.is_enforced():
+        # A member sees the default branch and the branches of their own workspaces.
+        from helpers.github import DEFAULT_BRANCH
+        branches = authz.visible_branches(identity_module.current_identity(), branches, DEFAULT_BRANCH)
     current = get_current_branch()
 
     # Ensure current branch is in the list
@@ -82,6 +89,9 @@ def render_branch_selector(
                 help="Create new branch",
                 use_container_width=True,
             ):
+                # New widget keys for every opening of the dialog.
+                epoch = st.session_state.get("branch_dialog_epoch", 0) + 1
+                st.session_state["branch_dialog_epoch"] = epoch
                 _show_create_branch_dialog()
     with col_badge:
         # The environment chip of the context bar says whether this is production, so no
@@ -99,16 +109,33 @@ def render_branch_selector(
 
 @st.dialog("Create New Branch")
 def _show_create_branch_dialog():
-    """Dialog for creating a new branch."""
+    """Dialog for creating a new branch.
+
+    A branch of a workspace starts with `<workspace>/`. A member cannot choose otherwise; admins,
+    and everybody with access control off, get it as a suggestion.
+    """
     current = get_current_branch()
+    prefix = authz.branch_prefix(get_current_workspace())
+    locked = not authz.session_is_admin()
+    key = f"new_branch_name_{st.session_state.get('branch_dialog_epoch', 0)}"
 
     st.markdown(f"Creating a new branch from **{current}**")
 
-    new_name = st.text_input(
-        "Branch name",
-        placeholder="feature/my-new-schema",
-        help="Use lowercase letters, numbers, and hyphens. Slashes are allowed for organization.",
-    )
+    help_text = "Use lowercase letters, numbers, and hyphens. Slashes are allowed for organization."
+    if locked:
+        st.markdown(f"Branches of this workspace start with `{prefix}`.")
+        typed = st.text_input(f"Branch name after `{prefix}`", placeholder="my-new-schema",
+                              help=help_text, key=key).strip().removeprefix(prefix)
+        new_name = prefix + typed if typed else ""
+    else:
+        typed = st.text_input(
+            "Branch name",
+            placeholder=f"{prefix}my-new-schema",
+            help=f"{help_text} Suggested: start with `{prefix}`, so that members of the workspace "
+                 "can use the branch.",
+            key=key,
+        )
+        new_name = typed
 
     col1, col2 = st.columns(2)
 
@@ -119,9 +146,8 @@ def _show_create_branch_dialog():
     with col2:
         if st.button("Create", type="primary", use_container_width=True, disabled=not new_name):
             if new_name:
-                # Validate branch name
-                import re
-                if not re.match(r'^[a-zA-Z0-9][a-zA-Z0-9/_-]*$', new_name):
+                # Validate branch name (for a member: the part after the prefix)
+                if not re.match(r'^[a-zA-Z0-9][a-zA-Z0-9/_-]*$', typed):
                     st.error("Invalid branch name. Use letters, numbers, hyphens, underscores, and slashes.")
                     return
 

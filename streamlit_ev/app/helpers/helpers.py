@@ -1,3 +1,4 @@
+import copy
 import streamlit as st
 import json
 
@@ -413,6 +414,7 @@ def update_repo_with_schema_usage(schema_name, schema_export_data):
         current_fields.add(field_name)
 
     updated = False
+    repo = copy.deepcopy(repo)  # the session changes only once the file is written
 
     for param_name, param in repo.items():
         used = param.get("usedInSchemas", [])
@@ -427,9 +429,10 @@ def update_repo_with_schema_usage(schema_name, schema_export_data):
             updated = True
 
     if updated:
-        st.session_state.repo = repo
         success, message = write_repo(repo, commit_message="Update schema usage tracking")
-        if not success:
+        if success:
+            st.session_state.repo = repo
+        else:
             st.warning(message)
 def readSchemaAndSetState(schema_data):
     internal = convert_export_to_internal(schema_data)

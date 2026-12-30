@@ -137,7 +137,14 @@ class TestBuilderRefusesBadNames(unittest.TestCase):
         at = self.run_builder("")
         at.text_input(key="event_name_input").set_value("  purchase  ").run()
         self.assertEqual(at.session_state.event_name, "purchase")
+        self.assertEqual(at.text_input(key="event_name_input").value, "purchase")
         self.assertFalse(at.button(key="send_gcp_btn").disabled)
+
+    def test_a_name_with_a_tab_inside_is_still_refused(self):
+        at = self.run_builder("")
+        at.text_input(key="event_name_input").set_value("pur\tchase").run()
+        self.assertTrue(any("control character" in e.value for e in at.error))
+        self.assertTrue(at.button(key="send_gcp_btn").disabled)
 
     def test_an_ordinary_name_can_be_saved(self):
         at = self.run_builder("purchase")

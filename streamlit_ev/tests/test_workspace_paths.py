@@ -207,7 +207,8 @@ class GcsPathTests(unittest.TestCase):
         bucket = MagicMock()
         bucket.blob.return_value.download_as_string.return_value = b"{}"
         with patch.object(st, "session_state", AttrDict(workspace="demo-b")), \
-             patch.object(gcp, "get_bucket", return_value=bucket):
+             patch.object(gcp, "get_bucket", return_value=bucket), \
+             patch.object(gcp, "listWorkspaceFolders", return_value=["demo-b"]):
             gcp.uploadJson({}, "a.json", silent=True)
             bucket.blob.assert_called_with("demo-b/a.json")
             gcp.readSchemaToJson("a.json")

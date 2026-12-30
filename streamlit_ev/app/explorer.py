@@ -2,7 +2,9 @@ import streamlit as st
 import json
 import os
 import time
+from helpers import authz
 from helpers.storage import (
+    access_refusal,
     list_schemas,
     read_schemas_parallel,
     read_repo,
@@ -133,10 +135,11 @@ def render_explorer():
                         sync_selection.setdefault(s, []).append(param)
 
             if sync_selection:
-                default_branch_blocked = direct_default_branch_save_blocked()
-                if default_branch_blocked:
-                    st.warning(DEFAULT_BRANCH_BLOCKED_MESSAGE)
-                if st.button("Sync Selected Schemas", type="primary", disabled=default_branch_blocked):
+                blocked = (DEFAULT_BRANCH_BLOCKED_MESSAGE if direct_default_branch_save_blocked()
+                           else access_refusal())
+                if blocked:
+                    st.warning(blocked)
+                if st.button("Sync Selected Schemas", type="primary", disabled=bool(blocked)):
                     success_count = 0
                     with st.spinner("Syncing..."):
                         for s_name in sync_selection.keys():
@@ -166,7 +169,12 @@ def render_explorer():
     # Show commit history if in GitHub mode
     if is_github_mode():
         with st.expander("Recent Changes", expanded=False):
-            render_commit_history(limit=5)
+            # The history of `default` is the whole schemas folder, other workspaces included.
+            if current_workspace == DEFAULT_WORKSPACE and not authz.session_is_admin():
+                st.markdown("Only admins can see recent changes of `default`, because its history "
+                            "covers every workspace.")
+            else:
+                render_commit_history(limit=5)
 
     if not schemas_content:
         st.info("No schemas found. Create a schema in the Builder or add files to the repository.")
@@ -287,10 +295,11 @@ def render_explorer():
                             st.markdown("---")
 
             if crit or minor:
-                default_branch_blocked = direct_default_branch_save_blocked()
-                if default_branch_blocked:
-                    st.warning(DEFAULT_BRANCH_BLOCKED_MESSAGE)
-                if st.button("Sync with Repo", key=f"fix-{schema_file}", disabled=default_branch_blocked):
+                blocked = (DEFAULT_BRANCH_BLOCKED_MESSAGE if direct_default_branch_save_blocked()
+                           else access_refusal())
+                if blocked:
+                    st.warning(blocked)
+                if st.button("Sync with Repo", key=f"fix-{schema_file}", disabled=bool(blocked)):
                     success, msgs = update_schema_full(schema_file, st.session_state.repo)
                     if success:
                         st.success("Schema updated!")
