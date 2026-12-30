@@ -10,8 +10,8 @@
 #      of the tfvars files and Terraform states in backups/<time>/. Old copies are removed only after
 #      a fully successful run, and only when they are older than 7 days and not among the 3 newest,
 #      so the copy taken before the first change of an upgrade survives any number of re-runs;
-#   2. the saved Terraform plan is applied (log table, function, gateway; only -target, never a
-#      full apply). Terraform updates the table before the function, because the function refers
+#   2. the saved Terraform plan is applied (log table, function, gateway, schema bucket versioning;
+#      only -target, never a full apply). Terraform updates the table before the function, because the function refers
 #      to the table;
 #   3. the table clustering is updated with `bq update` (Terraform ignores clustering changes,
 #      changing them there would recreate the table);
@@ -306,18 +306,22 @@ FN_BUCKET="$(jq -r '[.resources[]? | select(.type == "google_storage_bucket" and
 [ -n "$FN_BUCKET" ] || die "Cannot read the function source bucket from the Terraform state."
 FN_SA="$(jq -r '[.resources[]? | select(.type == "google_service_account" and .name == "function_sa") | .instances[0].attributes.email][0] // empty' "$STATE")"
 [ -n "$FN_SA" ] || die "Cannot read the function's service account from the Terraform state."
-missing_permissions() { # <token> <project|table|bucket|sa> <permission...>; prints the ones not granted
+SCHEMA_BUCKET="$(jq -r '[.resources[]? | select(.type == "google_storage_bucket" and .name == "eventvalidator_schemas_bucket") | .instances[0].attributes.name][0] // empty' "$STATE")"
+[ -n "$SCHEMA_BUCKET" ] || die "Cannot read the schema bucket from the Terraform state."
+missing_permissions() { # <token> <project|table|bucket|schemas|sa> <permission...>; prints the ones not granted
   local token="$1" scope="$2"; shift 2
-  local url p
+  local url p bucket="$FN_BUCKET"
   case "$scope" in
     project) url="https://cloudresourcemanager.googleapis.com/v1/projects/$PROJECT:testIamPermissions" ;;
     table)   url="https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT/datasets/$DATASET/tables/$TABLE:testIamPermissions" ;;
     # "Act as" the function's service account is often granted on that account only.
     sa)      url="https://iam.googleapis.com/v1/projects/$PROJECT/serviceAccounts/$FN_SA:testIamPermissions" ;;
-    bucket)  url="https://storage.googleapis.com/storage/v1/b/$FN_BUCKET/iam/testPermissions?"
+    bucket|schemas)
+             [ "$scope" = "bucket" ] || bucket="$SCHEMA_BUCKET"
+             url="https://storage.googleapis.com/storage/v1/b/$bucket/iam/testPermissions?"
              for p in "$@"; do url="${url}permissions=$p&"; done ;;
   esac
-  if [ "$scope" = "bucket" ]; then
+  if [ "$scope" = "bucket" ] || [ "$scope" = "schemas" ]; then
     secret_curl "Authorization: Bearer $token" "${url%&}" -o "$TMP/perm.json" 2>"$TMP/err" || return 2
   else
     jq -nc '{permissions: $ARGS.positional}' --args "$@" > "$TMP/perm-body.json"
@@ -340,6 +344,7 @@ MISSING_CLI=""
 for check in "TF project $TF_PROJECT_PERMS" \
              "TF table bigquery.tables.get bigquery.tables.update" \
              "TF bucket storage.objects.create storage.objects.delete" \
+             "TF schemas storage.buckets.update" \
              "TF sa iam.serviceAccounts.actAs" \
              "CLI project bigquery.jobs.create cloudfunctions.functions.get" \
              "CLI table bigquery.tables.get bigquery.tables.update bigquery.tables.createSnapshot"; do
@@ -362,7 +367,7 @@ if [ -n "$MISSING_TF$MISSING_CLI" ]; then
   echo "Nothing was changed." >&2
   exit 1
 fi
-okay "permissions for the function, table, gateway and snapshot"
+okay "permissions for the function, table, gateway, schema bucket and snapshot"
 echo
 
 # ---------------------------------------------------------------------------------------------
@@ -376,7 +381,8 @@ set +e
 terraform -chdir="$BACKEND" plan -input=false -no-color -detailed-exitcode -out="$PLAN" \
   -target=google_bigquery_table.event_validator_data_table \
   -target=google_cloudfunctions2_function.function \
-  -target=google_api_gateway_gateway.api_gateway > "$TMP/plan.log" 2>&1
+  -target=google_api_gateway_gateway.api_gateway \
+  -target=google_storage_bucket.eventvalidator_schemas_bucket > "$TMP/plan.log" 2>&1
 PLAN_RC=$?
 set -e
 [ "$PLAN_RC" -eq 0 ] || [ "$PLAN_RC" -eq 2 ] || { tail -30 "$TMP/plan.log" >&2; die "terraform plan failed."; }
@@ -405,12 +411,22 @@ allowed() { # <address without index> <actions> <deposed or ->
     archive_file.function_zip\|create|archive_file.function_zip\|update|archive_file.function_zip\|delete,create|archive_file.function_zip\|create,delete) return 0 ;;
     google_api_gateway_api_config.api_cfg\|create,delete|google_api_gateway_api_config.api_cfg\|update) return 0 ;;
     google_api_gateway_gateway.api_gateway\|update) return 0 ;;
+    # Object versioning. In place only: deleting or recreating the bucket would lose the schemas.
+    google_storage_bucket.eventvalidator_schemas_bucket\|update) return 0 ;;
     # The old sample-schema resources: only forgetting them is allowed (the files stay).
     google_storage_bucket_object.initial_schemas\|forget|google_storage_bucket_object.ga4_repo_json\|forget) return 0 ;;
     github_repository_file.schemas\|forget|github_repository_file.repo_json\|forget) return 0 ;;
   esac
   return 1
 }
+# The schema bucket may only gain versioning and its cleanup rule: any other in-place difference
+# (labels, CORS, a lifecycle rule someone added by hand would be replaced) is named and stops.
+BUCKET_OTHER="$(jq -r '.resource_changes[]?
+  | select(.address == "google_storage_bucket.eventvalidator_schemas_bucket" and .change.actions == ["update"])
+  | .change as $c | (($c.before // {}) | keys) + (($c.after // {}) | keys) | unique[]
+  | select(. != "versioning" and . != "lifecycle_rule")
+  | select((($c.after_unknown // {})[.] // false) != true)
+  | select(($c.before // {})[.] != ($c.after // {})[.])' "$TMP/plan.json" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
 BLOCKED=""
 TF_CHANGES=0
 while IFS="$(printf '\t')" read -r address actions deposed; do
@@ -419,7 +435,10 @@ while IFS="$(printf '\t')" read -r address actions deposed; do
   base="${address%%\[*}"
   note=""
   [ "$deposed" = "deposed" ] && note=" (left over from an earlier run)"
-  if allowed "$base" "$actions" "$deposed"; then
+  if [ "$base" = google_storage_bucket.eventvalidator_schemas_bucket ] && [ -n "$BUCKET_OTHER" ]; then
+    printf '  %-18s %s   <- NOT ALLOWED (also changes: %s)\n' "$actions" "$address" "$BUCKET_OTHER"
+    BLOCKED="$BLOCKED $address"
+  elif allowed "$base" "$actions" "$deposed"; then
     printf '  %-18s %s%s\n' "$actions" "$address" "$note"
   else
     printf '  %-18s %s%s   <- NOT ALLOWED\n' "$actions" "$address" "$note"
@@ -762,6 +781,10 @@ has_tfvar LOG_ACTUAL_VALUES_FLAG || MISSING_KEYS="$MISSING_KEYS LOG_ACTUAL_VALUE
 
 echo "Summary"
 echo "  Terraform:          $( [ "$TF_CHANGES" -gt 0 ] && echo "$TF_CHANGES change(s), listed above" || echo "up to date" )"
+if grep -q "^google_storage_bucket\.eventvalidator_schemas_bucket$(printf '\t')update" "$TMP/changes.tsv"; then
+  RETENTION="$(sed -n 's/^[[:space:]]*schema_version_retention_days[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$TFVARS" | head -1)"
+  echo "  schema bucket:      versioning on, old versions of files are kept ${RETENTION:-30} days"
+fi
 echo "  workspace column:   $( [ "$HAS_WS_COLUMN" = "true" ] && echo "present" || echo "added by the Terraform change" )"
 echo "  table clustering:   $( [ "$NEED_CLUSTERING" -eq 1 ] && echo "${CURRENT_CLUSTERING:-none} -> $CLUSTERING (bq update)" || echo "up to date" )"
 echo "  schema workflows:   $WORKFLOWS_STATE$( [ "$NEED_WORKFLOWS" -eq 1 ] && echo " (a pull request is opened; merge it)" )"

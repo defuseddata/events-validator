@@ -15,6 +15,21 @@ resource "google_storage_bucket" "eventvalidator_schemas_bucket" {
   provider = google
   force_destroy = var.force_destroy_buckets
 
+  # A bad save, sync or delete can be undone: overwritten and deleted files stay as old versions.
+  # force_destroy_buckets = true still removes the bucket, old versions included.
+  versioning {
+    enabled = true
+  }
+
+  # Old versions only: days_since_noncurrent_time never matches the live version of a file.
+  lifecycle_rule {
+    condition {
+      days_since_noncurrent_time = var.schema_version_retention_days
+    }
+    action {
+      type = "Delete"
+    }
+  }
 }
 
 resource "google_storage_bucket_object" "eventvalidatorfunction_object" {

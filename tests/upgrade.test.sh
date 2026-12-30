@@ -26,6 +26,8 @@ cat > "$T/fix/state.json" <<'EOF'
   {"mode": "managed", "type": "google_apikeys_key", "name": "gateway_key", "instances": [{"attributes": {"display_name": "gateway-key-0a1b2c3d"}}]},
   {"mode": "managed", "type": "google_storage_bucket", "name": "eventvalidatorfunction_bucket",
    "instances": [{"attributes": {"name": "fn-source-bucket"}}]},
+  {"mode": "managed", "type": "google_storage_bucket", "name": "eventvalidator_schemas_bucket",
+   "instances": [{"attributes": {"name": "demo-bucket"}}]},
   {"mode": "managed", "type": "google_service_account", "name": "function_sa",
    "instances": [{"attributes": {"email": "fn-sa@demo-project.iam.gserviceaccount.com"}}]}
 ]}
@@ -56,16 +58,30 @@ plan normal \
   "google_storage_bucket_object.eventvalidatorfunction_object:create,delete" \
   "google_api_gateway_api_config.api_cfg:create,delete" \
   "google_api_gateway_gateway.api_gateway:update" \
+  "google_storage_bucket.eventvalidator_schemas_bucket:update" \
   "google_service_account.function_sa:no-op" \
   "google_apikeys_key.gateway_key:no-op"
 plan empty "google_cloudfunctions2_function.function:no-op"
 plan table-replace "google_bigquery_table.event_validator_data_table:delete,create" "google_cloudfunctions2_function.function:update"
 plan key-replace "google_apikeys_key.gateway_key:delete,create" "google_cloudfunctions2_function.function:update"
 plan bucket-delete "google_storage_bucket.eventvalidator_schemas_bucket:delete"
+plan bucket-replace "google_storage_bucket.eventvalidator_schemas_bucket:delete,create"
+plan versioning "google_storage_bucket.eventvalidator_schemas_bucket:update"
 plan seed-forget "google_storage_bucket_object.initial_schemas[\"add_to_cart.json\"]:forget" "google_cloudfunctions2_function.function:update"
 plan seed-delete "google_storage_bucket_object.initial_schemas[\"add_to_cart.json\"]:delete"
 plan fn-replace "google_cloudfunctions2_function.function:delete,create"
 printf 'not json' > "$T/fix/plan-broken.json"
+cat > "$T/fix/plan-versioning-detail.json" <<'EOF'
+{"resource_changes": [{"address": "google_storage_bucket.eventvalidator_schemas_bucket", "change": {"actions": ["update"],
+  "before": {"name": "demo-bucket", "versioning": [], "lifecycle_rule": [], "updated": "2026-12-01"},
+  "after": {"name": "demo-bucket", "versioning": [{"enabled": true}], "lifecycle_rule": [{"action": [{"type": "Delete"}]}], "updated": null},
+  "after_unknown": {"updated": true}}}]}
+EOF
+cat > "$T/fix/plan-bucket-labels.json" <<'EOF'
+{"resource_changes": [{"address": "google_storage_bucket.eventvalidator_schemas_bucket", "change": {"actions": ["update"],
+  "before": {"name": "demo-bucket", "versioning": [], "labels": {"team": "a"}, "cors": []},
+  "after": {"name": "demo-bucket", "versioning": [{"enabled": true}], "labels": {}, "cors": []}}}]}
+EOF
 # Leftovers of an interrupted apply: the old gateway configuration and function archive are "deposed".
 cat > "$T/fix/plan-deposed.json" <<'EOF'
 {"resource_changes": [
@@ -301,7 +317,7 @@ check "exit 0" '[ $RC -eq 0 ]'
 check "says it is a dry run" 'echo "$OUT" | grep -q "Dry run: nothing was changed"'
 check "lists the planned changes" 'echo "$OUT" | grep -q "update  *google_bigquery_table.event_validator_data_table"'
 check "no apply, snapshot, clustering, PR, backups or tfvars change" 'no_change'
-check "plan uses exactly the three targets" '[ "$(grep "^terraform .* plan" "$T/log" | grep -o -- "-target=[^ ]*" | sort | tr "\n" " ")" = "-target=google_api_gateway_gateway.api_gateway -target=google_bigquery_table.event_validator_data_table -target=google_cloudfunctions2_function.function " ]'
+check "plan uses exactly the four targets" '[ "$(grep "^terraform .* plan" "$T/log" | grep -o -- "-target=[^ ]*" | sort | tr "\n" " ")" = "-target=google_api_gateway_gateway.api_gateway -target=google_bigquery_table.event_validator_data_table -target=google_cloudfunctions2_function.function -target=google_storage_bucket.eventvalidator_schemas_bucket " ]'
 check "the plan is saved to a file" 'grep "^terraform .* plan" "$T/log" | grep -q -- "-out="'
 check "--dry-run is the same" 'reset; run --dry-run; [ $RC -eq 0 ] && no_change'
 
@@ -334,7 +350,7 @@ check "the API key travels in the curl config" 'grep -q "key=FAKE-API-KEY-999" "
 check "the GitHub token reaches gh through the environment" 'grep -q "GHTOKEN ghp_FAKEGITHUBTOKEN1234567890" "$T/log.token"'
 
 echo "the plan guard stops before any change"
-for case in table-replace key-replace bucket-delete seed-delete fn-replace; do
+for case in table-replace key-replace bucket-delete bucket-replace seed-delete fn-replace; do
   reset; STUB_PLAN=$case run --apply --yes
   check "$case: fails" '[ $RC -eq 1 ]'
   check "$case: names the change" 'echo "$OUT" | grep -q "NOT ALLOWED"'
@@ -348,6 +364,24 @@ reset; STUB_PLAN_FAIL=1 run --apply --yes
 check "a failing plan stops" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "terraform plan failed" && no_change'
 reset; STUB_INIT_FAIL=1 run --apply --yes
 check "a failing init stops" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "terraform init failed" && no_change'
+
+echo "schema bucket versioning"
+reset; STUB_PLAN=versioning run
+check "dry run shows the versioning line, 30 days" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "schema bucket:      versioning on, old versions of files are kept 30 days" && no_change'
+reset; printf 'schema_version_retention_days = 90\n' >> "$T/root/terraform_backend/terraform.tfvars"; STUB_PLAN=versioning run
+check "the retention from tfvars is shown" 'echo "$OUT" | grep -q "are kept 90 days"'
+reset; STUB_PLAN=versioning run --apply --yes
+check "the in-place update is allowed and applied" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "NOT ALLOWED" && echo "$OUT" | grep -q "Terraform: 1 change(s) applied" && [ "$(called "terraform_backend apply")" -eq 1 ]'
+reset; STUB_PLAN=versioning-detail run --apply --yes
+check "only versioning and its rule differ (computed values aside): allowed" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "NOT ALLOWED"'
+reset; STUB_PLAN=bucket-labels run --apply --yes
+check "another bucket difference is named and stops" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "NOT ALLOWED (also changes: labels)" && echo "$OUT" | grep -q "Nothing was changed" && [ "$(called "terraform_backend apply")" -eq 0 ]'
+reset; STUB_PLAN=empty STUB_PLAN_RC=0 run
+check "no bucket update, no versioning line" '! echo "$OUT" | grep -q "schema bucket:"'
+reset; STUB_DENY=storage.buckets.update run --apply --yes
+check "no permission to update the bucket: stops with nothing changed, before the plan" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Application Default Credentials): storage.buckets.update" && [ "$(called "^terraform .* plan")" -eq 0 ] && no_change'
+reset; run
+check "that permission is tested on the schema bucket" 'grep -q "url = \"https://storage.googleapis.com/storage/v1/b/demo-bucket/iam/testPermissions?permissions=storage.buckets.update\"" "$T/log.curlcfg"'
 
 echo "checks that stop before the plan"
 reset; STUB_CLI_EXPIRED=1 run

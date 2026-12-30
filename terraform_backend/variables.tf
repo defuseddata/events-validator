@@ -72,6 +72,17 @@ variable "force_destroy_buckets" {
   default     = false
 }
 
+variable "schema_version_retention_days" {
+  description = "Days the schema bucket keeps old versions of overwritten or deleted files, to undo a bad save, sync or delete. The live version is never deleted by this rule."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.schema_version_retention_days >= 1 && floor(var.schema_version_retention_days) == var.schema_version_retention_days
+    error_message = "schema_version_retention_days must be a whole number, 1 or more."
+  }
+}
+
 variable "backend_min_instances" {
   description = "Minimum number of instances for the Cloud Function"
   type        = number

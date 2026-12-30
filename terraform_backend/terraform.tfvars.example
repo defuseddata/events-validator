@@ -21,6 +21,8 @@ LOG_ACTUAL_VALUES_FLAG = true
 # Deletion Safeguards (Recommended for production)
 deletion_protection   = true
 force_destroy_buckets = false
+# Days the schema bucket keeps old versions of overwritten or deleted files (default 30)
+# schema_version_retention_days = 30
 
 # Scaling Configuration
 backend_min_instances = 0

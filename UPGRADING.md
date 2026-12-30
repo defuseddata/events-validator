@@ -36,6 +36,16 @@ only and do the UI later with a run without that flag. An installation without a
 
 Note that `./install.sh --reinstall` is not an upgrade: it rewrites the `terraform.tfvars` files.
 
+## The schema bucket keeps old versions
+
+The upgrade turns on object versioning for the schema bucket: overwritten and deleted files
+(schemas, `repo.json`, access lists) are kept for 30 days (Terraform variable
+`schema_version_retention_days`), and the live version is never removed by that rule. To restore a
+file, list its versions with `gcloud storage ls --all-versions gs://BUCKET/path` and copy the one you
+want over it: `gcloud storage cp "gs://BUCKET/path#GENERATION" gs://BUCKET/path`. In GitHub mode the
+repository history is the main undo and the bucket versions are a second net: fix the file in the
+repository too, or the next sync replaces what you restored.
+
 ## Turning on access control
 
 Read "Access Control" in the README first. Then:
