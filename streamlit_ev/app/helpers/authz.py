@@ -152,6 +152,11 @@ def _is_technical(branch: str) -> bool:
     return branch.startswith(TECHNICAL_PREFIXES)
 
 
+def is_request_branch(branch: str) -> bool:
+    """A branch of an admin request (`workspace/...`, `access/...`): nothing is edited there."""
+    return _is_technical(branch)
+
+
 def branch_write_refusal(identity: Optional[Identity], branch: str, workspace: str) -> Optional[str]:
     """Why `identity` may not save the schemas of `workspace` to `branch`, or None.
 

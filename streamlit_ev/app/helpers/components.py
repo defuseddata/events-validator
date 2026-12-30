@@ -39,12 +39,18 @@ def render_branch_selector(
             st.caption("Storage: GCS (single branch)")
         return
 
+    from helpers.github import DEFAULT_BRANCH
     branches = list_branches()
     if authz.is_enforced():
         # A member sees the default branch and the branches of their own workspaces.
-        from helpers.github import DEFAULT_BRANCH
         branches = authz.visible_branches(identity_module.current_identity(), branches, DEFAULT_BRANCH)
+    # Branches of admin requests are not for editing (saves there are refused); the requests
+    # themselves are on the Workspaces page. Nobody is left on one.
+    branches = [b for b in branches if not authz.is_request_branch(b)]
     current = get_current_branch()
+    if authz.is_request_branch(current):
+        set_current_branch(DEFAULT_BRANCH)
+        current = DEFAULT_BRANCH
 
     # Ensure current branch is in the list
     if current not in branches:
