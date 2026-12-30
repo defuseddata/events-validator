@@ -79,6 +79,8 @@ class GitHubWriteTests(Base):
         self.post = self.patch(github.requests, "post")
         self.patch(github.requests, "get", return_value=MagicMock(
             status_code=200, json=MagicMock(return_value={"object": {"sha": "s"}, "sha": "s"})))
+        # The deleted-workspace check has its own tests (test_review_fixes_4).
+        self.patch(github, "deleted_workspace_refusal", return_value=None)
 
     def writers(self, branch):
         """Every GitHub write of the app, aimed at `branch`."""

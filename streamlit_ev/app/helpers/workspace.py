@@ -16,6 +16,10 @@ from typing import Optional
 import streamlit as st
 
 DEFAULT_WORKSPACE = "default"
+# A save into a workspace that was deleted while this session had it open would create it again.
+WORKSPACE_DELETED_MESSAGE = "This workspace was deleted. Nothing was saved."
+WORKSPACE_CHECK_FAILED_MESSAGE = (
+    "Could not check that the workspace still exists. Nothing was saved. Try again in a moment.")
 # Same rule as the sync workflow and the validator.
 # No ^/$ anchors on purpose: always use `fullmatch` (`$` would accept a trailing newline).
 WORKSPACE_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")

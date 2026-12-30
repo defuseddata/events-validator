@@ -94,6 +94,10 @@ class GithubPathTests(unittest.TestCase):
         p = patch.object(github, "_get_headers", return_value={})
         p.start()
         self.addCleanup(p.stop)
+        # The deleted-workspace check has its own tests (test_review_fixes_4).
+        p = patch.object(github, "deleted_workspace_refusal", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
 
     def _url(self, mock_get):
         return mock_get.call_args.args[0]

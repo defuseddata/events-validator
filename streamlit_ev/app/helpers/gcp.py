@@ -79,7 +79,7 @@ def _write_json(blob, text):
     finally:
         audit.log("schema.write", get_current_workspace(), ok, object=blob.name if isinstance(blob.name, str) else None)
 
-WORKSPACE_DELETED_MESSAGE = "This workspace was deleted. Nothing was saved."
+from helpers.workspace import WORKSPACE_CHECK_FAILED_MESSAGE, WORKSPACE_DELETED_MESSAGE  # noqa: E402,F401
 
 
 def deleted_workspace_refusal():
@@ -94,7 +94,8 @@ def deleted_workspace_refusal():
         if folder in listWorkspaceFolders():
             return None
     except Exception as e:
-        return f"Could not check that the workspace still exists. Nothing was saved. ({e})"
+        print(f"Could not check that workspace folder {folder} still exists: {e}")
+        return WORKSPACE_CHECK_FAILED_MESSAGE
     return WORKSPACE_DELETED_MESSAGE
 
 def uploadJson(data, destination_blob_name, silent=False):

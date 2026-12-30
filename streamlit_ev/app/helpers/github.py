@@ -20,7 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
 from helpers import audit, authz
-from helpers.workspace import join_path, get_current_workspace, reset_session_caches, WorkspaceListError
+from helpers.workspace import (join_path, get_current_workspace, reset_session_caches, WorkspaceListError,
+                               DEFAULT_WORKSPACE, WORKSPACE_CHECK_FAILED_MESSAGE, WORKSPACE_DELETED_MESSAGE)
 
 load_dotenv()
 
@@ -333,6 +334,25 @@ def read_workspaces_file(branch: str = DEFAULT_BRANCH) -> Optional[Dict[str, Any
         raise GitHubListError(f"{WORKSPACES_FILE} is not valid: {e}") from e
 
 
+def deleted_workspace_refusal() -> Optional[str]:
+    """Why nothing may be written to the current workspace because it is gone, or None.
+
+    A workspace exists while `workspaces.json` on the default branch lists it. A session that still
+    has a deleted one open would otherwise write `schemas/<ws>/` again, and once merged the sync
+    would bring its endpoint back. Read uncached on purpose; a failed read refuses too. (The
+    bucket's counterpart is gcp.deleted_workspace_refusal.)"""
+    from helpers.workspace import parse_workspaces
+    workspace = get_current_workspace()
+    if workspace == DEFAULT_WORKSPACE:
+        return None
+    try:
+        listed = {w["id"] for w in parse_workspaces(read_workspaces_file(DEFAULT_BRANCH))}
+    except Exception as e:  # noqa: BLE001  (GitHubListError, WorkspaceListError or anything else)
+        print(f"Could not check that workspace {workspace} still exists: {e}")  # may hold the API URL
+        return WORKSPACE_CHECK_FAILED_MESSAGE
+    return None if workspace in listed else WORKSPACE_DELETED_MESSAGE
+
+
 def get_file_sha(file_path: str, branch: str = DEFAULT_BRANCH) -> Optional[str]:
     """
     Get the SHA of a file (required for updates).
@@ -387,6 +407,10 @@ def write_schema(
 
     if not GITHUB_TOKEN:
         return False, "GitHub token required for write operations"
+
+    refusal = deleted_workspace_refusal()
+    if refusal:
+        return False, refusal
 
     # Every schema write in GitHub mode ends here (single saves and write_multiple_schemas alike):
     # never write over the parameter registry or outside the workspace folder.
@@ -459,6 +483,10 @@ def write_repo_json(
 
     if not GITHUB_TOKEN:
         return False, "GitHub token required for write operations"
+
+    refusal = deleted_workspace_refusal()
+    if refusal:
+        return False, refusal
 
     file_path = _repo_path("repo.json")
     url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/contents/{file_path}"
