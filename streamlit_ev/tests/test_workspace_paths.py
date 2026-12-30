@@ -94,7 +94,7 @@ class GithubPathTests(unittest.TestCase):
         p = patch.object(github, "_get_headers", return_value={})
         p.start()
         self.addCleanup(p.stop)
-        # The deleted-workspace check has its own tests (test_review_fixes_4).
+        # The deleted-workspace check has its own tests (test_workspace_deleted).
         p = patch.object(github, "deleted_workspace_refusal", return_value=None)
         p.start()
         self.addCleanup(p.stop)

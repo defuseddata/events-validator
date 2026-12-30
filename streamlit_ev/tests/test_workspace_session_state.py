@@ -1,3 +1,8 @@
+"""Session state around a workspace switch: the Builder draft and its widgets are dropped, caches are
+stamped with the workspace, the repo of the Explorer is reloaded only when needed, workspace names
+are validated, and reads are scoped to the workspace folder. From the workspace review rounds
+(2026-12-09 to 2026-12-11)."""
+
 import os
 import sys
 import unittest
@@ -68,6 +73,41 @@ class BuilderStateOnSwitchTests(unittest.TestCase):
             workspace.set_current_workspace("default")
         self.assertEqual(state["event_name"], "purchase")
 
+    def test_switch_clears_builder_widget_values_and_save_messages(self):
+        state = AttrDict(
+            workspace="default", event_name_input="purchase", schema_version_input=4,
+            upload_status=True, upload_error="x", toast_message="saved",
+        )
+        with patch.object(st, "session_state", state):
+            workspace.set_current_workspace("demo-b")
+        for key in ("event_name_input", "schema_version_input", "upload_error"):
+            self.assertNotIn(key, state, key)
+        # app.py initialises upload_status to None, so it is reset, not deleted ...
+        self.assertIn("upload_status", state)
+        self.assertIsNone(state["upload_status"])
+        # ... and a pending message of another page is not ours to drop.
+        self.assertEqual(state["toast_message"], "saved")
+
+    def test_stored_empty_workspace_is_default_so_selecting_default_keeps_the_draft(self):
+        for stored in ("", None):
+            state = AttrDict(workspace=stored, event_name="purchase", schema={"x": 1})
+            with patch.object(st, "session_state", state):
+                workspace.set_current_workspace("default")
+            self.assertEqual(state["event_name"], "purchase", repr(stored))
+
+
+class WorkspaceNameTests(unittest.TestCase):
+    """Workspace names: no trailing newline, and the pattern cannot be misused with `match`."""
+
+    def test_trailing_newline_is_not_a_valid_workspace(self):
+        for name in ("foo\n", "foo\r\n", "\nfoo"):
+            with self.assertRaises(ValueError, msg=repr(name)):
+                workspace.validate_workspace(name)
+
+    def test_pattern_has_no_anchors_so_match_cannot_be_misused(self):
+        self.assertIsNone(workspace.WORKSPACE_PATTERN.fullmatch("foo\n"))
+        self.assertEqual(workspace.WORKSPACE_PATTERN.pattern.count("$"), 0)
+
 
 class EmptyWorkspaceTests(unittest.TestCase):
     def test_none_means_current_but_empty_is_an_error(self):
@@ -116,6 +156,18 @@ class RepoJsonReadTests(unittest.TestCase):
         blob.upload_from_string.assert_called_once()
 
 
+class DefaultWorkspaceListingTests(unittest.TestCase):
+    """The default workspace is the bucket root: list only root objects."""
+
+    def test_default_list_uses_a_root_only_listing(self):
+        bucket = MagicMock()
+        bucket.list_blobs.return_value = []
+        with patch.object(st, "session_state", AttrDict()), \
+             patch.object(gcp, "get_bucket", return_value=bucket):
+            gcp.listAllSchemas()
+        bucket.list_blobs.assert_called_once_with(delimiter="/")
+
+
 class CommitHistoryTests(unittest.TestCase):
     def _params(self, state, **kwargs):
         with patch.object(st, "session_state", state), \
@@ -132,6 +184,15 @@ class CommitHistoryTests(unittest.TestCase):
     def test_explicit_file_path_wins(self):
         params = self._params({"workspace": "demo-b"}, file_path="schemas/demo-b/a.json")
         self.assertEqual(params["path"], "schemas/demo-b/a.json")
+
+    def test_empty_schema_repo_path_does_not_send_an_empty_path_filter(self):
+        with patch.object(st, "session_state", {}), \
+             patch.object(github, "SCHEMA_REPO_PATH", ""), \
+             patch.object(github, "is_configured", return_value=True), \
+             patch.object(github, "_get_headers", return_value={}), \
+             patch.object(github.requests, "get", return_value=ok([])) as get:
+            github.get_commit_history(branch="main")
+        self.assertNotIn("path", get.call_args.kwargs["params"])
 
 
 REPO_SCRIPT = f"""
@@ -161,45 +222,6 @@ class ExplorerRepoReloadTests(unittest.TestCase):
         at.session_state["workspace"] = "demo-b"
         at.run()
         self.assertEqual(at.session_state["repo"], {"owner": "demo-b"})
-
-
-class SecondReviewTests(unittest.TestCase):
-    def test_trailing_newline_is_not_a_valid_workspace(self):
-        for name in ("foo\n", "foo\r\n", "\nfoo"):
-            with self.assertRaises(ValueError, msg=repr(name)):
-                workspace.validate_workspace(name)
-
-    def test_switch_clears_builder_widget_values_and_save_messages(self):
-        state = AttrDict(
-            workspace="default", event_name_input="purchase", schema_version_input=4,
-            upload_status=True, upload_error="x", toast_message="saved",
-        )
-        with patch.object(st, "session_state", state):
-            workspace.set_current_workspace("demo-b")
-        for key in ("event_name_input", "schema_version_input", "upload_error"):
-            self.assertNotIn(key, state, key)
-        # app.py initialises upload_status to None, so it is reset, not deleted ...
-        self.assertIn("upload_status", state)
-        self.assertIsNone(state["upload_status"])
-        # ... and a pending message of another page is not ours to drop.
-        self.assertEqual(state["toast_message"], "saved")
-
-    def test_default_list_uses_a_root_only_listing(self):
-        bucket = MagicMock()
-        bucket.list_blobs.return_value = []
-        with patch.object(st, "session_state", AttrDict()), \
-             patch.object(gcp, "get_bucket", return_value=bucket):
-            gcp.listAllSchemas()
-        bucket.list_blobs.assert_called_once_with(delimiter="/")
-
-    def test_empty_schema_repo_path_does_not_send_an_empty_path_filter(self):
-        with patch.object(st, "session_state", {}), \
-             patch.object(github, "SCHEMA_REPO_PATH", ""), \
-             patch.object(github, "is_configured", return_value=True), \
-             patch.object(github, "_get_headers", return_value={}), \
-             patch.object(github.requests, "get", return_value=ok([])) as get:
-            github.get_commit_history(branch="main")
-        self.assertNotIn("path", get.call_args.kwargs["params"])
 
 
 COUNTING_SCRIPT = f"""
@@ -235,6 +257,17 @@ class RepoSetByOtherPagesTests(unittest.TestCase):
         self.assertEqual(at.session_state["repo"], {"from_builder": True})
         self.assertEqual(at.session_state["repo_reads"], 0)
 
+    def test_unsaved_repo_edits_survive_opening_the_explorer_after_a_switch(self):
+        at = AppTest.from_string(COUNTING_SCRIPT, default_timeout=30)
+        at.session_state["workspace"] = "demo-b"
+        at.session_state["explorer_cache"] = workspace.new_explorer_cache(
+            branch="main", workspace="demo-b"
+        )
+        at.session_state["repo"] = {"edited_on_repo_page": True}
+        at.run()
+        self.assertEqual(at.session_state["repo"], {"edited_on_repo_page": True})
+        self.assertEqual(at.session_state["repo_reads"], 0)
+
 
 class SessionCacheHelperTests(unittest.TestCase):
     def test_new_explorer_cache_shape(self):
@@ -257,38 +290,12 @@ class SessionCacheHelperTests(unittest.TestCase):
         self.assertEqual(state["explorer_cache"], workspace.new_explorer_cache(workspace="default"))
         self.assertNotIn("repo", state)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
-class ThirdReviewTests(unittest.TestCase):
     def test_cache_recreated_by_a_switch_is_stamped_with_the_new_workspace(self):
         state = AttrDict(workspace="default", explorer_cache={"schemas": {"a": 1}}, repo={"p": 1})
         with patch.object(st, "session_state", state):
             workspace.set_current_workspace("demo-b")
         self.assertEqual(state["explorer_cache"]["workspace"], "demo-b")
 
-    def test_unsaved_repo_edits_survive_opening_the_explorer_after_a_switch(self):
-        at = AppTest.from_string(COUNTING_SCRIPT, default_timeout=30)
-        at.session_state["workspace"] = "demo-b"
-        at.session_state["explorer_cache"] = workspace.new_explorer_cache(
-            branch="main", workspace="demo-b"
-        )
-        at.session_state["repo"] = {"edited_on_repo_page": True}
-        at.run()
-        self.assertEqual(at.session_state["repo"], {"edited_on_repo_page": True})
-        self.assertEqual(at.session_state["repo_reads"], 0)
 
-    def test_pattern_has_no_anchors_so_match_cannot_be_misused(self):
-        self.assertIsNone(workspace.WORKSPACE_PATTERN.fullmatch("foo\n"))
-        self.assertEqual(workspace.WORKSPACE_PATTERN.pattern.count("$"), 0)
-
-
-class FourthReviewTests(unittest.TestCase):
-    def test_stored_empty_workspace_is_default_so_selecting_default_keeps_the_draft(self):
-        for stored in ("", None):
-            state = AttrDict(workspace=stored, event_name="purchase", schema={"x": 1})
-            with patch.object(st, "session_state", state):
-                workspace.set_current_workspace("default")
-            self.assertEqual(state["event_name"], "purchase", repr(stored))
+if __name__ == "__main__":
+    unittest.main()

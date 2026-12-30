@@ -1,7 +1,7 @@
-"""Second round of review fixes: saves into a deleted workspace, the access cache after a change."""
+"""Nothing is saved into a workspace that was deleted while a session had it open: GCS mode (the
+folders are the list of workspaces) and GitHub mode (the production workspaces.json).
+From the review rounds of 2026-12-29 and 2026-12-30."""
 
-import base64
-import json
 import os
 import sys
 import unittest
@@ -9,11 +9,9 @@ from unittest.mock import MagicMock, patch
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../app"))
 sys.path.append(APP_DIR)
+sys.path.append(os.path.dirname(__file__))
 
-from helpers import access_admin, access_store, gcp, storage, workspace_admin
-
-ACCESS = json.dumps({"version": 1, "admins": ["alice@example.com"],
-                     "workspaces": {"demo-a": {"members": ["bob@example.com"]}}}).encode()
+from helpers import gcp, github, storage, workspace
 
 
 class Base(unittest.TestCase):
@@ -72,53 +70,52 @@ class DeletedWorkspaceTests(Base):
         self.assertEqual(self.blob.upload_from_string.call_count, 2)
 
 
-class CacheAfterChangeTests(Base):
+class GitHubDeletedWorkspaceTests(unittest.TestCase):
+    LISTED = {"workspaces": [{"id": "demo-a", "name": "Demo A"}]}
+
     def setUp(self):
-        self.now = 0.0
-        self.down = False
+        self.session = {}
+        for target, attr, value in (
+            (workspace.st, "session_state", self.session),
+            (github, "is_configured", lambda: True),
+            (github, "GITHUB_TOKEN", "t"),
+            (github.authz, "write_refusal", lambda *a, **k: None),
+        ):
+            p = patch.object(target, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.read = patch.object(github, "read_workspaces_file", return_value=self.LISTED).start()
+        self.addCleanup(patch.stopall)
+        self.put = patch.object(github.requests, "put").start()
 
-        def read():
-            if self.down:
-                raise access_store.ReadError("down")
-            return ACCESS, "1"
+    def use(self, ws):
+        self.session[workspace._SESSION_KEY] = ws
 
-        store = access_store.AccessStore(read, clock=lambda: self.now)
-        self.patch(access_store, "_store", store)
-        self.assertEqual(access_store.load().status, access_store.OK)
+    def test_a_deleted_workspace_gets_nothing(self):
+        self.use("demo-b")
+        for write in (lambda: github.write_schema("purchase", {}, "demo-b/x"),
+                      lambda: github.write_repo_json({}, "demo-b/x")):
+            self.assertEqual(write(), (False, workspace.WORKSPACE_DELETED_MESSAGE))
+        self.put.assert_not_called()
+        self.read.assert_called_with(github.DEFAULT_BRANCH)  # the production list, not the branch
 
-    def outage_status(self):
-        self.down, self.now = True, access_store.CACHE_SECONDS + 1
-        return access_store.load().status
+    def test_listed_and_default_workspaces_pass(self):
+        self.use("demo-a")
+        self.assertIsNone(github.deleted_workspace_refusal())
+        self.read.reset_mock()
+        self.use(workspace.DEFAULT_WORKSPACE)
+        self.assertIsNone(github.deleted_workspace_refusal())
+        self.read.assert_not_called()  # default always exists: no request
 
-    def test_pull_request_keeps_the_grace_fallback(self):
-        self.patch(storage, "is_github_mode", return_value=True)
-        self.patch(access_admin, "_github_change", return_value={"ok": True, "applied": False})
-        self.assertTrue(access_admin._change("demo-a", [], ["bob@example.com"])["ok"])
-        self.assertEqual(self.outage_status(), access_store.STALE)
-
-    def gcs(self):
-        self.patch(storage, "is_github_mode", return_value=False)
-        self.patch(access_store, "read_file", side_effect=lambda: (ACCESS, "1"))
-        return self.patch(access_admin, "write_gcs")
-
-    def test_applied_change_drops_the_fallback(self):
-        write = self.gcs()
-        self.assertTrue(access_admin._change("demo-a", [], ["bob@example.com"])["ok"])
-        write.assert_called_once()
-        self.assertEqual(self.outage_status(), access_store.UNAVAILABLE)
-
-    def test_write_of_unknown_outcome_drops_the_fallback(self):
-        self.gcs().side_effect = RuntimeError("timeout")
-        self.assertFalse(access_admin._change("demo-a", [], ["bob@example.com"])["ok"])
-        self.assertEqual(self.outage_status(), access_store.UNAVAILABLE)
-
-    def test_failure_before_the_write_keeps_the_fallback(self):
-        write = self.gcs()
-        self.patch(access_store, "read_file", side_effect=access_store.ReadError("down"))
-        self.patch(workspace_admin, "_error", return_value={"ok": False})
-        self.assertFalse(access_admin._change("demo-a", [], ["bob@example.com"])["ok"])
-        write.assert_not_called()
-        self.assertEqual(self.outage_status(), access_store.STALE)
+    def test_an_unreadable_list_refuses(self):
+        self.use("demo-a")
+        self.read.side_effect = github.GitHubListError("Could not read workspaces.json: 503")
+        with patch("builtins.print"):
+            refusal = github.deleted_workspace_refusal()
+        self.assertEqual(refusal, workspace.WORKSPACE_CHECK_FAILED_MESSAGE)  # no API URL on the page
+        with patch("builtins.print"):
+            self.assertEqual(github.write_schema("purchase", {}, "demo-a/x")[0], False)
+        self.put.assert_not_called()
 
 
 if __name__ == "__main__":
