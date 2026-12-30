@@ -44,6 +44,11 @@ class TestSnapshot(unittest.TestCase):
         rendered[2]["value"] = "false"
         self.assertNotEqual(snapshot({"schema": loaded}), snapshot({"schema": rendered}))
 
+    def test_a_field_named_like_a_core_entry_still_counts(self):
+        loaded = {2: {"key": "version", "type": "string", "value": "a", "description": ""}}
+        edited = {2: {**loaded[2], "value": "b"}}
+        self.assertNotEqual(snapshot({"schema": loaded}), snapshot({"schema": edited}))
+
     def test_a_field_without_a_name_is_unsaved_work(self):
         # Save leaves it out, but switching workspace must not drop it silently.
         loaded = {2: {"key": "currency", "type": "string", "value": "EUR", "description": ""}}

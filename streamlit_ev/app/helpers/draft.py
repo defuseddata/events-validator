@@ -18,6 +18,7 @@ BASELINE_KEY = "builder_draft_baseline"
 # Schema ids the Builder always rewrites from event_name / schema_version on every render.
 # They are not user content, so they must not make an empty draft look dirty.
 _CORE_FIELD_IDS = (0, 1)
+_CORE_KEYS = ("event_name", "version")  # the keys export_schema gives fields 0 and 1
 
 
 def snapshot(state: Mapping) -> dict:
@@ -50,9 +51,10 @@ def _as_saved(fields: dict):
         return copy.deepcopy(fields)
     exported.pop("event_name", None)  # the empty core entries export_schema always adds
     exported.pop("version", None)
-    unnamed = {}
+    unnamed = {}  # compared as they are: left out of the export above
     for field_id, field in fields.items():
-        if not _named(field):
+        # A field named like a core entry was dropped together with it.
+        if not _named(field) or str(field.get("key") or "").strip() in _CORE_KEYS:
             unnamed[field_id] = field
         for nested_id, nested in (field.get("nestedSchema") or {}).items():
             if not _named(nested):
