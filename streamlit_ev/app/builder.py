@@ -241,7 +241,7 @@ def render_schema_param(field_id, field):
     if is_overridden:
         cols[0].caption(f":orange[This parameter has a default value set in the repo ({repo_default}). Click ↺ to reset to it.]")
     elif differs_from_repo:
-        cols[0].caption(":gray[Differs from what's currently in the repo for this parameter (no default set there). Click ↺ to revert.]")
+        cols[0].markdown(":small[Differs from what's currently in the repo for this parameter (no default set there). Click ↺ to revert.]")
 
     # Actions: Reset and Delete (icon-only — column is too narrow for "Reset" as text)
     cols[3].space("small")  # push the buttons down to the input row (below the widget labels)
@@ -556,7 +556,7 @@ def render_array_param(field_id, field):
         if is_n_overridden:
             cols[0].caption(f":orange[This parameter has a default value set in the repo ({r_val}). Click ↺ to reset to it.]")
         elif n_differs_from_repo:
-            cols[0].caption(":gray[Differs from what's currently in the repo for this key (no default set there). Click ↺ to revert.]")
+            cols[0].markdown(":small[Differs from what's currently in the repo for this key (no default set there). Click ↺ to revert.]")
 
         if n_differs_from_repo:
             cols[3].space("small")

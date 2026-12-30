@@ -134,26 +134,25 @@ def uploadJson(data, destination_blob_name, silent=False):
     return
 
 def listAllSchemas():
+    # Raises on failure (like listWorkspaceFolders): a failed listing must not look like "no schemas",
+    # or the Builder would let a new schema overwrite a live one.
     bucket = get_bucket()
-    if not bucket: return []
-    try:
-        folder = workspace_folder()
-        if folder:
-            prefix = f"{folder}/"
-            blobs = bucket.list_blobs(prefix=prefix, delimiter="/")
-            names = [blob.name[len(prefix):] for blob in blobs]
-        else:
-            # Default workspace = bucket root. The delimiter keeps the listing to root objects
-            # instead of paging through every workspace folder.
-            names = [blob.name for blob in bucket.list_blobs(delimiter="/")]
-        return [n for n in names if n.endswith('.json') and '/' not in n]
-    except Exception as e:
-        print(f"Error listing schemas: {e}")
-        return []
+    if not bucket:
+        raise RuntimeError("GCP not initialized (check credentials)")
+    folder = workspace_folder()
+    if folder:
+        prefix = f"{folder}/"
+        blobs = bucket.list_blobs(prefix=prefix, delimiter="/")
+        names = [blob.name[len(prefix):] for blob in blobs]
+    else:
+        # Default workspace = bucket root. The delimiter keeps the listing to root objects
+        # instead of paging through every workspace folder.
+        names = [blob.name for blob in bucket.list_blobs(delimiter="/")]
+    return [n for n in names if n.endswith('.json') and '/' not in n]
 
 def listWorkspaceFolders():
     """Top-level folders of the bucket (candidate workspaces; names are validated by the caller)."""
-    # Unlike the schema listing this raises on failure: a failed listing must not look like
+    # Raises on failure: a failed listing must not look like
     # "no workspaces" (the chooser would offer only default and a save could land there).
     bucket = get_bucket()
     if not bucket:

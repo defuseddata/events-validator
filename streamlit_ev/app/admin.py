@@ -282,17 +282,21 @@ def _delete_dialog(epoch: int, ws: str, name: str, count) -> None:
                     f"After that, the workspace and {its} are removed, and events sent to its endpoint "
                     "are rejected and will not appear in the Validation Report.")
     else:
-        st.markdown(f"The workspace and {its} are deleted **immediately. This cannot be undone.** Events sent "
-                    "to its endpoint are rejected from then on, and they do not appear in the Validation Report.")
+        st.markdown(f"The workspace and {its} are deleted **immediately**, and you cannot undo this in the app. "
+                    "Your technical contact can restore the files in Cloud Storage for a limited time (30 days "
+                    "by default). Events sent to its endpoint are rejected from then on, and they do not appear "
+                    "in the Validation Report.")
     if ws == get_current_workspace() and not gh:
         st.markdown(f"You are working in `{ws}`. You will be moved to `default`, "
                     "and unsaved changes in the Builder are lost.")
     typed = st.text_input(f"Type `{ws}` to confirm", key=f"admin_del_typed_{epoch}")
-    label = f"Send deletion request for {ws}" if gh else f"Delete {ws} permanently"
+    label = f"Send deletion request for {ws}" if gh else f"Delete {ws}"
+    confirmed = typed.strip() == ws
     cancel, send = st.columns(2)
     _cancel(cancel, f"admin_del_cancel_{epoch}")
-    if send.button(f":red[{label}]", icon=":material/delete:", width="stretch",
-                   disabled=typed.strip() != ws, key=f"admin_del_send_{epoch}"):
+    # No red on a disabled button: it would look like it can be pressed.
+    if send.button(f":red[{label}]" if confirmed else label, icon=":material/delete:", width="stretch",
+                   disabled=not confirmed, key=f"admin_del_send_{epoch}"):
         _send(workspace_admin.delete_workspace, ws, typed.strip(), deleted=ws)
 
 
@@ -324,7 +328,7 @@ def _add_body(epoch: int, ws, name: str) -> None:
     label = "Send for approval" if gh else "Add admin" if admins else "Add people"
     if send.button(label, type="primary", width="stretch", key=f"admin_add_send_{epoch}"):
         access = access_store.load().access or AccessList()
-        existing = set(access.admins) | set(authz.break_glass_admins()) if admins else access.members(ws)
+        existing = set(access.admins) if admins else access.members(ws)
         new, problems = access_admin.parse_entries(text, existing, admin=admins)
         if problems:
             for problem in problems:
@@ -346,7 +350,11 @@ def _add_admin_dialog(epoch: int) -> None:
 @st.dialog("Remove access", on_dismiss=_close_dialog)
 def _remove_dialog(epoch: int, ws, name: str, entry: str) -> None:
     gh = _github()
-    if ws is None:
+    if ws is None and entry in authz.break_glass_admins():
+        st.markdown(f"{access_admin.code(entry)} is taken off the admin list, but stays an admin: the "
+                    "address is also an emergency admin in the installation settings. To remove it there, "
+                    "ask whoever installed Events Validator.")
+    elif ws is None:
         st.markdown(f"{access_admin.code(entry)} will no longer be an admin.")
     else:
         st.markdown(f"{access_admin.code(entry)} will no longer be on the list of **{md_text(name)}**.")
@@ -466,7 +474,7 @@ def _cannot_read_text() -> str:
             f"Ask your technical contact to check `{where}`.")
 
 
-def _entry_row(ws, entry: str, me, can_edit: bool, last_admin: bool) -> None:
+def _entry_row(ws, entry: str, me, can_edit: bool, last_admin: bool, also_operator: bool = False) -> None:
     who, action = st.columns([7, 2], vertical_alignment="center")
     with who:
         with st.container(horizontal=True, vertical_alignment="center", gap="small"):
@@ -477,6 +485,10 @@ def _entry_row(ws, entry: str, me, can_edit: bool, last_admin: bool) -> None:
                 st.text(entry, width="content")
             if entry == me:
                 st.markdown(":blue[**· you**]", width="content")
+            if also_operator:
+                st.badge("Also set by the operator", icon=":material/lock:", color="violet",
+                         help="Also an emergency admin in the installation settings: stays an admin "
+                              "even when removed from this list.")
     if not can_edit:
         return
     if ws is None and entry == me:
@@ -528,16 +540,18 @@ def _render_admins(blocked: bool) -> None:
         _render_result("admins")
         readable, access, _ = _access_view()
         operator = authz.break_glass_admins()
-        listed = [e for e in access.admins if e not in operator]
         me = _my_email()
         if not readable:
             st.markdown(_cannot_read_text())
         else:
             if not access.admins:
                 st.markdown("No admins on the list yet.")
-            for email in listed:
-                _entry_row(None, email, me, not blocked, len(access.admins) == 1)
-        for email in operator:
+            # Every list entry gets its own row, also an operator's address: hidden behind the
+            # operator row it could be neither seen nor removed here.
+            for email in access.admins:
+                _entry_row(None, email, me, not blocked, len(access.admins) == 1,
+                           also_operator=email in operator)
+        for email in (e for e in operator if not (readable and e in access.admins)):
             with st.container(horizontal=True, vertical_alignment="center", gap="small"):
                 st.text(email, width="content")
                 if email == me:
@@ -773,7 +787,8 @@ def _render_danger_zone(ws: str, deleting: bool, blocked: bool) -> None:
             st.markdown("Sends a deletion request for approval. Once approved, events sent to this endpoint "
                         "are rejected.")
         else:
-            st.markdown("Deletes the workspace immediately. **This cannot be undone.**")
+            st.markdown("Deletes the workspace immediately. **You cannot undo this in the app.** Your technical "
+                        "contact can restore the files for a limited time (30 days by default).")
         # No red on a disabled button: it would look like it can be pressed.
         if st.button("Delete workspace" if blocked else ":red[Delete workspace]",
                      icon=":material/delete:", key=f"admin_del_{ws}",

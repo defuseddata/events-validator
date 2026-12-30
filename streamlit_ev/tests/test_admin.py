@@ -301,13 +301,16 @@ class AdminPageTests(unittest.TestCase):
     def test_delete_needs_the_exact_id(self):
         at = self._click(self._app(admin_selected="demo-a"), "admin_del_demo-a")
         self.assertEqual(self._dialog_labels(at, "admin_del_cancel") + self._dialog_labels(at, "admin_del_send"),
-                         ["Cancel", ":red[Send deletion request for demo-a]"])
+                         ["Cancel", "Send deletion request for demo-a"])
         keys = self._keys(at)
         self.assertLess(keys.index("admin_del_cancel_1"), keys.index("admin_del_send_1"))
         at = self._run(at.text_input(key="admin_del_typed_1").input("demo-b"))
         self.assertTrue(at.button(key="admin_del_send_1").disabled)
+        self.assertNotIn(":red", at.button(key="admin_del_send_1").label)  # disabled must not look enabled
         self.delete.assert_not_called()
         at = self._run(at.text_input(key="admin_del_typed_1").input("demo-a"))
+        self.assertEqual(at.button(key="admin_del_send_1").label, ":red[Send deletion request for demo-a]")
+        self.assertFalse(at.button(key="admin_del_send_1").disabled)
         self._submit(at, "admin_del_send_1")
         self.delete.assert_called_once_with("demo-a", "demo-a")
 
@@ -317,7 +320,12 @@ class AdminPageTests(unittest.TestCase):
                                     "applied": True}
         at = self._app(admin_selected="demo-a", workspace="demo-a")
         at = self._click(at, "admin_del_demo-a")
-        self.assertIn("Delete demo-a permanently", at.button(key="admin_del_send_1").label)
+        self.assertEqual(at.button(key="admin_del_send_1").label, "Delete demo-a")
+        text = self._text(at)
+        self.assertNotIn("cannot be undone", text)
+        self.assertIn("you cannot undo this in the app", text)
+        self.assertIn("**You cannot undo this in the app.**", text)  # the danger zone
+        self.assertIn("30 days by default", text)
         at = self._run(at.text_input(key="admin_del_typed_1").input("demo-a"))
         at = self._submit(at, "admin_del_send_1")
         self.assertEqual(at.session_state["workspace"], "default")

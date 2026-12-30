@@ -18,7 +18,8 @@ downloaded or uploaded again.
 
 GCS mode (no repository): changes apply to the bucket immediately.
 - create: `<id>/repo.json` = {}, optionally copies of the default schemas (bucket root).
-- delete: every object under `<id>/`. There is no undo, because the bucket has no versioning.
+- delete: every object under `<id>/`. The app has no undo; the bucket is versioned, so the files can be
+  restored by hand for 30 days (`schema_version_retention_days`).
 - rename: not available. A workspace's name is its folder (decision 2026-12-28, v1).
 
 A delete also removes the workspace's entry in `access.json` (GitHub: in the same commit), so a new

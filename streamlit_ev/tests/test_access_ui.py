@@ -82,16 +82,41 @@ class AccessPageTests(test_admin.AdminPageTests):
         self.assertEqual([s.value for s in at.success], [access_admin.SENT_MESSAGE])
         self.assertNotIn("admin_dialog", at.session_state)
 
-    def test_add_admin_refuses_an_operator_admin_and_a_domain(self):
+    def test_add_admin_refuses_a_listed_admin_and_a_domain(self):
         at = self._click(self._app(), "admin_add_admin")
-        at.text_area(key="admin_add_text_1").input("operator@example.com\n*@example.com")
+        at.text_area(key="admin_add_text_1").input(f"{DANA}\n*@example.com")
         at = self._run(at.button(key="admin_add_send_1").click())
         errors = [e.value for e in at.error]
-        self.assertIn("`operator@example.com` is already on the list.", errors)
+        self.assertIn(f"`{DANA}` is already on the list.", errors)
         self.assertTrue(any("An admin must be one person" in e for e in errors))
-        at.text_area(key="admin_add_text_1").input("erin@example.com")
-        self._submit(at, "admin_add_send_1")
-        self.admins.assert_called_once_with(added=["erin@example.com"])
+        self.admins.assert_not_called()
+
+    def test_lone_operator_admin_can_add_their_own_address_to_an_empty_list(self):
+        self.access = access_store.AccessState(access_store.MISSING)
+        os.environ["LOCAL_DEV_USER"] = "operator@example.com"
+        at = self._click(self._app(), "admin_add_admin")
+        at.text_area(key="admin_add_text_1").input("operator@example.com")
+        at = self._submit(at, "admin_add_send_1")
+        self.assertEqual([e.value for e in at.error], [])
+        self.admins.assert_called_once_with(added=["operator@example.com"])
+
+    def test_an_operator_address_on_the_list_is_shown_and_removable(self):
+        self.access = access_store.AccessState(access_store.OK, access=parse_access(json.dumps({
+            "version": 1, "admins": [ALICE, "operator@example.com"], "workspaces": {}})))
+        at = self._app()
+        keys = {b.key for b in at.button}
+        self.assertIn("admin_rm:_admins:operator@example.com", keys)
+        text = self._text(at)  # st.badge renders as badge markdown
+        self.assertIn("Also set by the operator", text)
+        self.assertNotIn("Set by the operator", text)  # one row, not a second operator row
+
+    def test_removing_an_operator_address_says_it_stays_an_admin(self):
+        self.access = access_store.AccessState(access_store.OK, access=parse_access(json.dumps({
+            "version": 1, "admins": [ALICE, "operator@example.com"], "workspaces": {}})))
+        at = self._click(self._app(), "admin_rm:_admins:operator@example.com")
+        text = self._text(at)
+        self.assertIn("but stays an admin", text)
+        self.assertNotIn("will no longer be an admin", text)
 
     def test_remove_dialog_safe_button_first(self):
         at = self._click(self._app(admin_selected="demo-a"), f"admin_rm:demo-a:{BOB}")
@@ -174,7 +199,11 @@ def load_tests(loader, tests, pattern):
     suite = unittest.TestSuite()
     for name in ("test_people_column", "test_access_section", "test_empty_workspace", "test_admins_section",
                  "test_add_dialog_safe_button_first_errors_then_send",
-                 "test_add_admin_refuses_an_operator_admin_and_a_domain", "test_remove_dialog_safe_button_first",
+                 "test_add_admin_refuses_a_listed_admin_and_a_domain",
+                 "test_lone_operator_admin_can_add_their_own_address_to_an_empty_list",
+                 "test_an_operator_address_on_the_list_is_shown_and_removable",
+                 "test_removing_an_operator_address_says_it_stays_an_admin",
+                 "test_remove_dialog_safe_button_first",
                  "test_remove_admin", "test_gcs_labels", "test_pending_access_request_blocks_edits_with_a_reason",
                  "test_no_list_yet", "test_unreadable_list_is_not_shown_or_edited"):
         suite.addTest(AccessPageTests(name))

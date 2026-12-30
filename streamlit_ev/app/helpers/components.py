@@ -103,7 +103,7 @@ def render_branch_selector(
         # The environment chip of the context bar says whether this is production, so no
         # separate "production" badge here.
         label = f"GitHub · {info['owner']}/{info['repo']} @ {current}".replace("]", ")")
-        st.markdown(f":gray-badge[{label}]")
+        st.markdown(f":blue-badge[{label}]")
 
     # Handle branch change
     if new_branch != current:

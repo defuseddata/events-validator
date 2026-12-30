@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import sys
 import unittest
@@ -12,6 +13,7 @@ APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../app"))
 sys.path.insert(0, APP_DIR)
 
 import validation_report  # noqa: E402
+from helpers import storage  # noqa: E402
 
 START, END = date(2026, 12, 1), date(2026, 12, 7)
 
@@ -122,11 +124,12 @@ class TestReportShowsWorkspace(unittest.TestCase):
         self.assertEqual(at.session_state["fetched_for"], ["default"])
 
     def test_the_report_says_it_shows_production_logs(self):
-        at = AppTest.from_string(SCRIPT, default_timeout=30).run()
-        self.assertIn(
-            "This report shows what the live validator logged in production, not the branch selected in the app.",
-            [c.value for c in at.caption],
-        )
+        base = "This report shows what the live validator logged in production"
+        for github_mode, expected in ((True, base + ", not the branch selected in the app."), (False, base + ".")):
+            with self.subTest(github_mode=github_mode), \
+                    patch.object(storage, "GITHUB_CONFIGURED", github_mode):
+                at = AppTest.from_string(SCRIPT, default_timeout=30).run()
+                self.assertIn(expected, [c.value for c in at.caption])
 
     def test_named_workspace(self):
         at = AppTest.from_string(SCRIPT, default_timeout=30)
@@ -166,6 +169,63 @@ class TestErrorsAreNotCached(unittest.TestCase):
             df = validation_report.load_data(START, END, "default")
         self.assertTrue(df.is_empty())
         self.assertIn("no `workspace` column yet", err.call_args[0][0])
+
+
+PERF_SCRIPT = f"""
+import sys
+sys.path.insert(0, {APP_DIR!r})
+from datetime import datetime
+import polars as pl
+import streamlit as st
+import validation_report
+
+status = st.session_state.get("statuses", ["error", "valid", "error"])
+df = pl.DataFrame({{
+    "event_id": ["1", "2", "3"], "event_name": ["purchase"] * 3, "field": ["value"] * 3,
+    "error_type": ["type"] * 3, "expected": ["a"] * 3, "actual": ["old", "ok", "new"],
+    "timestamp": [datetime(2026, 12, 1), datetime(2026, 12, 2), datetime(2026, 12, 3)], "status": status,
+}})
+real_fetch = validation_report.fetch_data
+validation_report.fetch_data = lambda *a: df
+try:
+    validation_report.render_validation_report()
+finally:
+    validation_report.fetch_data = real_fetch
+"""
+
+
+class TestReportTables(unittest.TestCase):
+    def _app(self, statuses=None):
+        at = AppTest.from_string(PERF_SCRIPT, default_timeout=30)
+        if statuses:
+            at.session_state["statuses"] = statuses
+        at.run()
+        self.assertEqual([e.value for e in at.exception], [])
+        return at
+
+    def test_worst_performer_errors_are_not_shown_as_good_news(self):
+        worst = [m for m in self._app().metric if m.label == "Worst Performer"][0]
+        self.assertEqual(worst.value, "value")
+        self.assertEqual(worst.proto.color, worst.proto.MetricColor.RED)
+        self.assertEqual(worst.proto.direction, worst.proto.MetricDirection.NONE)
+
+    def test_no_errors_names_no_worst_performer(self):
+        worst = [m for m in self._app(["valid"] * 3).metric if m.label == "Worst Performer"][0]
+        self.assertEqual(worst.value, "No errors")
+        self.assertEqual(worst.delta, "")
+
+    def test_raw_failure_logs_are_newest_first(self):
+        logs = [d.value for d in self._app().dataframe if "actual" in d.value.columns][0]
+        self.assertEqual(logs["actual"].tolist(), ["new", "old"])
+
+
+class TestEnvironmentWinsOverDotenv(unittest.TestCase):
+    def test_report_module_does_not_override_real_variables(self):
+        spec = importlib.util.spec_from_file_location("report_env_probe", validation_report.__file__)
+        with patch("dotenv.load_dotenv") as load:
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        self.assertTrue(load.called)
+        self.assertFalse(any(c.kwargs.get("override") for c in load.call_args_list))
 
 
 if __name__ == "__main__":

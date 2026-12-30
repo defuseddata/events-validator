@@ -8,10 +8,11 @@ from google.cloud import bigquery
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from helpers.gcp import get_bq_client
+from helpers.storage import is_github_mode
 from helpers.workspace import DEFAULT_WORKSPACE, get_current_workspace
 
-# Load .env file - override=True ensures .env values take precedence over OS env vars
-load_dotenv(override=True)
+# Real environment variables win over .env (ACCESS_CONTROL, LOCAL_DEV_USER in local runs).
+load_dotenv()
 
 # BigQuery table configuration from environment variables
 # Defaults match Terraform resource definitions in terraform_ev/bigquery.tf
@@ -160,7 +161,12 @@ def render_parameter_performance(df: pl.DataFrame):
     col1, col2, col3 = st.columns(3)
     col1.metric("Parameters Tracked", perf.height)
     col2.metric("Overall Error Rate", f"{overall_error_rate:.1f}%")
-    col3.metric("Worst Performer", worst["field"], f"{worst['error_rate']:.1f}% errors")
+    if total_errors:
+        # Inverse: errors are bad news (red). No arrow: there is no earlier period to compare with.
+        col3.metric("Worst Performer", worst["field"], f"{worst['error_rate']:.1f}% errors",
+                    delta_color="inverse", delta_arrow="off")
+    else:
+        col3.metric("Worst Performer", "No errors")
 
     st.dataframe(
         perf.to_pandas(),
@@ -238,7 +244,8 @@ def compute_anchor_range(anchor: str, unit: str, n: int, today):
 
 def render_validation_report():
     st.title("Validation Report")
-    st.caption("This report shows what the live validator logged in production, not the branch selected in the app.")
+    st.caption("This report shows what the live validator logged in production"
+               + (", not the branch selected in the app." if is_github_mode() else "."))
     workspace = get_current_workspace()
     st.caption(f"Workspace: {workspace}")
 
@@ -404,7 +411,7 @@ def render_validation_report():
                 # Raw Data Table
                 st.subheader("Raw Failure Logs")
                 st.dataframe(
-                    error_df.to_pandas(),
+                    error_df.sort("timestamp", descending=True, nulls_last=True).to_pandas(),
                     column_config={
                         "timestamp": st.column_config.DatetimeColumn("Timestamp", format="D MMM YYYY, h:mm a"),
                     },
