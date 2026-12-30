@@ -13,6 +13,7 @@ dependencies = [
     "requests>=2.31.0",
     "streamlit>=1.52.2",
     "streamlit-option-menu>=0.4.0",
+    "cryptography>=46.0.0",
     "db-dtypes>=1.5.0",
     "altair>=6.0.0",
     "polars>=1.37.0",
