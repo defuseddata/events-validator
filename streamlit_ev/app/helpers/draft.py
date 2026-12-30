@@ -32,9 +32,37 @@ def snapshot(state: Mapping) -> dict:
     schema = state.get("schema") or {}
     return {
         "event_name": "" if event_name is None else str(event_name).strip(),
-        "schema": copy.deepcopy({k: v for k, v in schema.items() if k not in _CORE_FIELD_IDS}),
+        "schema": _as_saved({k: v for k, v in schema.items() if k not in _CORE_FIELD_IDS}),
         "schema_version": 0 if schema_version is None else copy.deepcopy(schema_version),
     }
+
+
+def _as_saved(fields: dict):
+    """The fields as Save would write them. Rendering rewrites some fields without changing the
+    saved file (a boolean True becomes "true", an empty value is dropped, a regex field loses its
+    value), and fields that are collapsed are not rendered at all, so the raw state is no measure
+    of an edit. Save leaves out fields without a name, so those are compared as they are: a field
+    being built is still unsaved work. So is a field that cannot be exported yet."""
+    from helpers.helpers import export_schema  # helpers imports this module
+    try:
+        exported = export_schema(fields)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return copy.deepcopy(fields)
+    exported.pop("event_name", None)  # the empty core entries export_schema always adds
+    exported.pop("version", None)
+    unnamed = {}
+    for field_id, field in fields.items():
+        if not _named(field):
+            unnamed[field_id] = field
+        for nested_id, nested in (field.get("nestedSchema") or {}).items():
+            if not _named(nested):
+                unnamed[(field_id, nested_id)] = nested
+    # Deep copies: the export shares lists and dicts with the live state.
+    return copy.deepcopy({"saved": exported, "unnamed": unnamed})
+
+
+def _named(field) -> bool:
+    return bool(str(field.get("key") or "").strip()) if isinstance(field, Mapping) else True
 
 
 def mark_builder_clean() -> None:

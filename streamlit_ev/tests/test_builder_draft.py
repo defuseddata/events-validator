@@ -31,7 +31,29 @@ class DraftTestCase(unittest.TestCase):
 
 class TestSnapshot(unittest.TestCase):
     def test_defaults(self):
-        self.assertEqual(snapshot({}), {"event_name": "", "schema": {}, "schema_version": 0})
+        self.assertEqual(snapshot({}), {"event_name": "", "schema": {"saved": {}, "unnamed": {}},
+                                        "schema_version": 0})
+
+    def test_compares_what_save_writes(self):
+        # A render turns a loaded True into "true" and drops an empty value: the file is the same.
+        loaded = {2: {"key": "is_member", "type": "boolean", "value": True, "description": ""},
+                  3: {"key": "coupon", "type": "string", "value": "", "description": ""}}
+        rendered = {2: {"key": "is_member", "type": "boolean", "value": "true", "description": ""},
+                    3: {"key": "coupon", "type": "string", "description": ""}}
+        self.assertEqual(snapshot({"schema": loaded}), snapshot({"schema": rendered}))
+        rendered[2]["value"] = "false"
+        self.assertNotEqual(snapshot({"schema": loaded}), snapshot({"schema": rendered}))
+
+    def test_a_field_without_a_name_is_unsaved_work(self):
+        # Save leaves it out, but switching workspace must not drop it silently.
+        loaded = {2: {"key": "currency", "type": "string", "value": "EUR", "description": ""}}
+        building = dict(loaded)
+        building[3] = {"key": "", "type": "number", "value": "5", "description": "price"}
+        self.assertNotEqual(snapshot({"schema": loaded}), snapshot({"schema": building}))
+        nested = {2: {"key": "items", "type": "array", "description": "",
+                      "nestedSchema": {"0": {"key": "", "type": "string", "value": "x"}}}}
+        self.assertNotEqual(snapshot({"schema": nested}),
+                            snapshot({"schema": {2: {**nested[2], "nestedSchema": {}}}}))
 
     def test_strips_event_name_and_keeps_values(self):
         snap = snapshot({"event_name": "  add_to_cart ", "schema": {2: {"key": "a"}}, "schema_version": 3})

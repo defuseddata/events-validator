@@ -93,5 +93,56 @@ class TestDraftAfterBuilderRender(unittest.TestCase):
         self.assertTrue(self.at.session_state["DIRTY"])
 
 
+
+# Fields the Builder's renders rewrite without changing the saved file: a boolean (True -> "true"),
+# a type-only string (its empty "value" is dropped) and a regex field.
+REWRITTEN_FIELDS = (
+    '"is_member": {{"type": "boolean", "value": True}}, '
+    '"coupon": {{"type": "string"}}, '
+    '"email": {{"type": "string", "regex": "^.+@.+$"}},'
+)
+
+
+class TestDraftWithFieldsTheBuilderRewrites(TestDraftAfterBuilderRender):
+    def setUp(self):
+        global SCRIPT
+        original = SCRIPT
+        SCRIPT = SCRIPT.replace('"currency": {{"type": "string", "value": "EUR"}},'.replace("{{", "{").replace("}}", "}"),
+                                REWRITTEN_FIELDS.replace("{{", "{").replace("}}", "}"))
+        assert SCRIPT != original
+        try:
+            super().setUp()
+        finally:
+            SCRIPT = original
+
+
+
+class TestDraftLoadedWithFieldsCollapsed(TestDraftWithFieldsTheBuilderRewrites):
+    """Collapsed fields are not rendered, so they are rewritten only when expanded later."""
+
+    def setUp(self):
+        global SCRIPT
+        original = SCRIPT
+        SCRIPT = SCRIPT.replace('st.session_state.setdefault("schema_branch", "test")',
+                                'st.session_state.setdefault("schema_branch", "test")\n'
+                                'st.session_state.setdefault("expanded_schema_builder", False)')
+        assert SCRIPT != original
+        try:
+            super().setUp()
+        finally:
+            SCRIPT = original
+
+    def test_expanding_the_fields_later_is_not_an_edit(self):
+        self.assertFalse(self.at.session_state["DIRTY"])
+        self.at.session_state["expanded_schema_builder"] = True
+        self.at.run()
+        self.assertFalse(self.at.session_state["DIRTY"])
+
+    def test_an_edit_through_a_widget_makes_it_dirty(self):
+        self.at.session_state["expanded_schema_builder"] = True
+        self.at.run()
+        super().test_an_edit_through_a_widget_makes_it_dirty()
+
+
 if __name__ == "__main__":
     unittest.main()

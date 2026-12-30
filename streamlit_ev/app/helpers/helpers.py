@@ -113,8 +113,10 @@ def convert_export_to_internal(export):
 
 
 # Export builder → JSON
-def export_schema():
-    schema = st.session_state.schema
+def export_schema(schema=None):
+    """The schema file Save writes, built from `schema` (default: the Builder's)."""
+    if schema is None:
+        schema = st.session_state.schema
     export = {}
 
     # event_name
