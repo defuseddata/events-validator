@@ -97,6 +97,15 @@ echo "║             Event Validator Setup Wizard                     ║"
 echo "╚══════════════════════════════════════════════════════════════╝"
 echo -e "${NC}"
 
+# The UI image is tagged with the commit it is built from (as upgrade.sh does). Without a clean git
+# checkout no commit describes the code, so the tag does not name one.
+if GIT_CHANGES="$(git status --porcelain 2>/dev/null)" && [ -z "$GIT_CHANGES" ] \
+   && GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null)" && [ -n "$GIT_SHA" ]; then
+    UI_IMAGE_TAG="ui-multi-tenant-$GIT_SHA"
+else
+    UI_IMAGE_TAG="ui-local-$(date -u +%Y%m%d-%H%M%S)"
+fi
+
 # --- Project Preferences ---
 echo "Do you want to enable GitHub GitOps synchronization (Optional)? [Y/n]"
 echo "If enabled, schemas will be continuously synced from a GitHub repository."
@@ -600,7 +609,9 @@ done
 # --reinstall keeps the access settings it finds; a new installation starts with what is chosen here.
 OLD_ACCESS_CONTROL=""
 OLD_BREAK_GLASS=""
+OLD_IMAGE_TAG=""  # kept when the image build is skipped on a reinstall
 if [ -f terraform_ui/terraform.tfvars ]; then
+    OLD_IMAGE_TAG="$(awk -F'"' '/^[[:space:]]*streamlit_image_tag[[:space:]]*=/ { print $2; exit }' terraform_ui/terraform.tfvars)"
     OLD_ACCESS_CONTROL="$(awk -F'"' '/^[[:space:]]*access_control[[:space:]]*=/ { print $2; exit }' terraform_ui/terraform.tfvars)"
     # The list may span several lines: read from the key to the closing bracket.
     OLD_BREAK_GLASS="$(awk -F'"' '/^[[:space:]]*break_glass_admins[[:space:]]*=/ { on = 1 } on { for (i = 2; i <= NF; i += 2) print $i; if (index($0, "]")) exit }' terraform_ui/terraform.tfvars)"
@@ -609,9 +620,9 @@ if [ -f terraform_ui/terraform.tfvars ]; then
 else
     echo ""
     echo "With access control on, the UI shows each person only the workspaces listed for them."
-    echo "Off: everyone who passes IAP can use everything. You can turn it on later (access_control in terraform_ui)."
-    read -p "Turn access control on now? (y/N) " INPUT_ENFORCE
-    if [[ "$INPUT_ENFORCE" =~ ^[Yy] ]]; then ACCESS_CONTROL="enforced"; else ACCESS_CONTROL="off"; fi
+    echo "Off: everyone who passes IAP can use everything. You can change it later (access_control in terraform_ui)."
+    read -p "Turn access control on? (Y/n) " INPUT_ENFORCE
+    if [[ "$INPUT_ENFORCE" =~ ^[Nn] ]]; then ACCESS_CONTROL="off"; else ACCESS_CONTROL="enforced"; fi
 fi
 BREAK_GLASS_TF="\"$ADMIN_EMAIL\""
 for a in $OLD_BREAK_GLASS; do
@@ -831,6 +842,13 @@ echo "Do you want to use Classic Global Load Balancer (\$18/mo) for standard IAP
 echo "If NO, it will use Cloud Run Direct Integration (Cheaper/Free, Preview feature)."
 read -p "Use Classic Load Balancer? (y/N) " INPUT_LB
 if [[ "$INPUT_LB" =~ ^[Yy] ]]; then USE_LB="true"; else USE_LB="false"; fi
+# Access control checks the IAP token's audience. That was tested with direct IAP only; a wrong
+# audience with the load balancer would lock everybody out, the first admin included.
+if [ "$USE_LB" = "true" ] && [ "$ACCESS_CONTROL" = "enforced" ]; then  # a reinstall that switches to the LB too
+    echo -e "${YELLOW}Access control has not been tested with the Classic Load Balancer yet. If its sign-in check fails, nobody can open the UI until access_control is set to \"off\" and applied again.${NC}"
+    read -p "Keep access control on? (y/N) " INPUT_LB_ENFORCE
+    if [[ ! "$INPUT_LB_ENFORCE" =~ ^[Yy] ]]; then ACCESS_CONTROL="off"; fi
+fi
 
 echo ""
 echo -e "${YELLOW}--- Security Notice: OAuth Consent Screen ---${NC}"
@@ -989,7 +1007,7 @@ ui_max_instances       = $UI_MAX_INST
 iap_client_id          = "$IAP_CLIENT_ID"
 iap_client_secret      = "$IAP_CLIENT_SECRET"
 authorized_users       = $USERS_TF_LIST
-streamlit_image_tag    = "latest"
+streamlit_image_tag    = "$UI_IMAGE_TAG"
 
 # Security mode
 use_classic_load_balancer = $USE_LB
@@ -1035,14 +1053,31 @@ if [[ ! "$CONFIRM_BUILD" =~ ^[Nn] ]]; then
 
    cd ..
    echo -e "${YELLOW}Building Docker Image via Cloud Build... (this may take 2-4 minutes)${NC}"
-   if ! gcloud builds submit --project="$PROJECT_ID" --region="$REGION" --tag "$REGION-docker.pkg.dev/$PROJECT_ID/event-validator-ui-repo/event-validator-ui:latest" ./streamlit_ev; then
+   if ! gcloud builds submit --project="$PROJECT_ID" --region="$REGION" --tag "$REGION-docker.pkg.dev/$PROJECT_ID/event-validator-ui-repo/event-validator-ui:$UI_IMAGE_TAG" ./streamlit_ev; then
        echo -e "${RED}Error: Failed to build and push the UI Docker image.${NC}"
        echo -e "${YELLOW}Hint: Ensure 'cloudbuild.googleapis.com' API is enabled and your project has billing attached.${NC}"
        exit 1
    fi
    echo -e "${GREEN}✓ UI Image built and pushed successfully.${NC}"
 else
-   echo -e "${YELLOW}Skipping UI build... The final deployment might fail if the image doesn't exist.${NC}"
+   # The tag is new on every checkout or change, so a skipped build may leave tfvars pointing at an
+   # image that was never pushed: fall back to the image of the existing installation, or stop.
+   UI_IMAGE="$REGION-docker.pkg.dev/$PROJECT_ID/event-validator-ui-repo/event-validator-ui"
+   if gcloud artifacts docker images describe "$UI_IMAGE:$UI_IMAGE_TAG" --project="$PROJECT_ID" >/dev/null 2>&1; then
+       echo -e "${YELLOW}Skipping UI build: the image $UI_IMAGE_TAG already exists.${NC}"
+   elif [ -n "$OLD_IMAGE_TAG" ] && gcloud artifacts docker images describe "$UI_IMAGE:$OLD_IMAGE_TAG" --project="$PROJECT_ID" >/dev/null 2>&1; then
+       # The copy holds secrets: outside the checkout, private, removed at once.
+       TFVARS_TMP="$(mktemp)"
+       awk -v l="streamlit_image_tag    = \"$OLD_IMAGE_TAG\"" '!done && /^[[:space:]]*streamlit_image_tag[[:space:]]*=/ { print l; done = 1; next } { print }' \
+           terraform_ui/terraform.tfvars > "$TFVARS_TMP"
+       cat "$TFVARS_TMP" > terraform_ui/terraform.tfvars  # keeps the file's permissions
+       rm -f "$TFVARS_TMP"
+       echo -e "${YELLOW}Skipping UI build: keeping the image of the existing installation ($OLD_IMAGE_TAG).${NC}"
+   else
+       echo -e "${RED}Error: the UI image $UI_IMAGE_TAG does not exist and was not built, so the UI cannot be deployed.${NC}"
+       echo "Run ./install.sh --reinstall again and answer Y to the build question."
+       exit 1
+   fi
 fi
 
 # --- Step 6: UI Deployment ---
@@ -1102,4 +1137,8 @@ fi
 echo ""
 if [ -n "$GITHUB_TOKEN" ] && [ -n "$SCHEMA_REPO_OWNER" ] && [ -n "$SCHEMA_REPO_NAME" ]; then
     echo "You can view your schema repository at: https://github.com/$SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME"
+fi
+if [ "$ACCESS_CONTROL" = "enforced" ]; then
+    echo ""
+    echo "Access control is on: others who sign in see \"no access yet\" until an admin adds them on the Workspaces page."
 fi

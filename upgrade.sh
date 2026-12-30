@@ -20,22 +20,30 @@
 #   5. final check: the function is ACTIVE and the gateway answers a dry-run request on both paths
 #      (it waits up to 15 minutes for a new gateway configuration to spread). The final check also
 #      runs when there is nothing left to upgrade, so a re-run after a failed check checks again;
-#   6. UI (only with terraform_ui state and tfvars here): access.json is created when it is missing
-#      and a first admin is given (never overwritten; ./ui-setup.sh), then, after a SECOND
-#      confirmation, the missing UI settings are appended to terraform_ui/terraform.tfvars and the
-#      shown full terraform_ui plan is applied. Access control is never turned on here, and the UI
-#      image is not built here.
+#   6. UI (only when there is one): access.json is created when it is missing (never overwritten;
+#      ./ui-setup.sh), then the UI settings are added to terraform_ui/terraform.tfvars
+#      (streamlit_image_tag is changed to the new image) and the shown full terraform_ui plan is
+#      applied. It has its own, SECOND confirmation, asked right after the first one.
 #
-# A failing check of the UI part (step 6) only skips the UI, with a warning.
+# The UI image (tag ui-multi-tenant-<commit>) is built with Cloud Build right after the
+# confirmations, before the backups and any change, so a failed build changes nothing. An image
+# that already has the tag is not built again.
+# Access control is turned on only with --enable-access-control.
+#
+# Every check of the UI part runs before any change. When the UI exists and cannot be upgraded, the
+# script stops; --skip-ui upgrades the backend only.
 # The script stops before any change when another check fails, and whenever the plan would delete or
 # recreate the log table, the dataset, a bucket or the API key, or touch anything outside the list
 # of expected resources. Running it again is safe: it only does what is still missing.
 #
-# Usage: ./upgrade.sh [--apply] [--yes] [--admin=<email>]
+# Usage: ./upgrade.sh [--apply] [--yes] [--admin=<email>] [--skip-ui] [--enable-access-control]
 #   (no flags)   check and report, change nothing (same as --dry-run)
 #   --apply      make the changes, after confirmation
 #   --yes        do not ask for confirmation
 #   --admin=     first admin of the UI: used when access.json is missing and for break_glass_admins
+#   --skip-ui    upgrade the backend only and leave the UI as it is
+#   --enable-access-control
+#                set access_control = "enforced" for the UI
 #
 # Needs: gcloud, bq, terraform (1.7+), jq, curl, git; gh in GitHub mode. Tokens and API keys are read
 # into variables only and never printed.
@@ -59,11 +67,14 @@ GATEWAY_INTERVAL="${EV_GATEWAY_INTERVAL:-30}"
 
 usage() {
   cat <<'USAGE'
-Usage: ./upgrade.sh [--apply] [--yes] [--admin=<email>]
+Usage: ./upgrade.sh [--apply] [--yes] [--admin=<email>] [--skip-ui] [--enable-access-control]
   (no flags)   check and report, change nothing (same as --dry-run)
   --apply      make the changes, after confirmation
   --yes        do not ask for confirmation
   --admin=     first admin of the UI (for a missing access.json and break_glass_admins)
+  --skip-ui    upgrade the backend only and leave the UI as it is
+  --enable-access-control
+               set access_control = "enforced" for the UI (needs access.json with an admin)
 USAGE
 }
 
@@ -71,12 +82,16 @@ APPLY=0
 ASSUME_YES=0
 ADMIN=""
 ADMIN_GIVEN=0
+SKIP_UI=0
+ENABLE_AC=0
 for arg in "$@"; do
   case "$arg" in
     --apply) APPLY=1 ;;
     --dry-run) APPLY=0 ;;
     --yes) ASSUME_YES=1 ;;
     --admin=*) ADMIN="${arg#--admin=}"; ADMIN_GIVEN=1 ;;
+    --skip-ui) SKIP_UI=1 ;;
+    --enable-access-control) ENABLE_AC=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -87,6 +102,10 @@ warn() { echo "  warning: $1"; WARNINGS=$((WARNINGS + 1)); }
 okay() { echo "  ok: $1"; }
 WARNINGS=0
 
+if [ "$SKIP_UI" -eq 1 ] && [ "$ENABLE_AC" -eq 1 ]; then
+  echo "Error: --enable-access-control changes the UI, so it cannot be used with --skip-ui. Nothing was changed." >&2
+  exit 2
+fi
 if [ "$ADMIN_GIVEN" -eq 1 ]; then
   ADMIN="$("$ROOT/ui-setup.sh" check-email "$ADMIN")" || exit 2
 fi
@@ -216,7 +235,9 @@ okay "installation is supported: log table $TABLE_REF partitioned on date_utc, f
 UI_FOUND=0
 if has_managed_resources "$UI_DIR/terraform.tfstate"; then
   UI_FOUND=1
-  okay "UI: found (Terraform state in terraform_ui/)"
+  if [ "$SKIP_UI" -eq 1 ]; then okay "UI: found, skipped (--skip-ui)"; else okay "UI: found (Terraform state in terraform_ui/)"; fi
+elif [ "$SKIP_UI" -eq 1 ]; then
+  okay "UI: not looked for (--skip-ui)"
 else
   if ! secret_curl "Authorization: Bearer $CLI_TOKEN" \
       "https://run.googleapis.com/apis/serving.knative.dev/v1/namespaces/$PROJECT/services" \
@@ -225,11 +246,15 @@ else
     die "Cannot check whether a UI exists (Cloud Run services of $PROJECT, HTTP $(cat "$TMP/run.code" 2>/dev/null)). Check that the account may list Cloud Run services."
   fi
   if jq -e --arg n "$UI_SERVICE" '[.items[]? | select(.metadata.name == $n)] | length > 0' "$TMP/run.json" >/dev/null; then
-    UI_FOUND=1
-    warn "UI: the Cloud Run service $UI_SERVICE exists, but there is no Terraform state in terraform_ui/. The UI cannot be upgraded from this directory."
+    echo "Error: The UI service $UI_SERVICE exists, but this directory has no terraform_ui/terraform.tfstate, so the UI cannot be upgraded from here. Run ./upgrade.sh from the directory the UI was installed from (the one with terraform_ui/terraform.tfstate), or copy that state file into terraform_ui/ here. To upgrade only the backend now, run again with --skip-ui." >&2
+    echo "Nothing was changed." >&2
+    exit 1
   else
     okay "UI: none (backend-only installation)"
   fi
+fi
+if [ "$ENABLE_AC" -eq 1 ] && [ "$UI_FOUND" -eq 0 ]; then
+  die "--enable-access-control needs a UI, and this installation has none. Nothing was changed."
 fi
 
 # (5) GitHub mode: the token works, sees the repository, and does not expire soon.
@@ -414,15 +439,19 @@ echo
 # ---------------------------------------------------------------------------------------------
 # UI (step 8 of the upgrade): settings, access.json and a full terraform_ui plan. Only reading here.
 # ---------------------------------------------------------------------------------------------
-UI_UPGRADE=0       # the UI can be updated from this directory
-UI_SKIPPED=""      # why not, when there is a UI
+UI_UPGRADE=0       # there is a UI and it is part of this run
 UI_CHANGES=0
 UI_KEYS=""         # settings missing in terraform_ui/terraform.tfvars
+UI_CHANGED_KEYS="" # settings there that get a new value
 ACCESS_STATE=""    # present | missing | invalid
 ACCESS_MODE=""; ACCESS_TARGET=""; ACCESS_BRANCH=""
 UI_TFVARS="$UI_DIR/terraform.tfvars"
 UI_PLAN="$TMP/ui.tfplan"
+UI_REPO="event-validator-ui-repo"
+UI_TAG=""; UI_IMAGE=""; UI_PROJECT=""; UI_REGION=""
+NEED_BUILD=0
 : > "$TMP/ui-lines"
+: > "$TMP/ui-changed-lines"
 
 ui_tfvar() { awk -F'"' -v k="$1" '$0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print $2; exit }' "$UI_TFVARS"; }
 has_ui_tfvar() { grep -q -E "^[[:space:]]*$1[[:space:]]*=" "$UI_TFVARS"; }
@@ -433,47 +462,95 @@ ui_setting() { # <key> <value> <line for the tfvars file>
   printf '%s\n' "$3" >> "$TMP/ui-lines"
   export "TF_VAR_$1=$2"
 }
-
-if [ "$UI_FOUND" -eq 1 ]; then
-  if ! has_managed_resources "$UI_DIR/terraform.tfstate"; then
-    UI_SKIPPED="no Terraform state in terraform_ui/"
-  elif [ ! -f "$UI_TFVARS" ]; then
-    UI_SKIPPED="no terraform_ui/terraform.tfvars"
-  else
-    UI_UPGRADE=1
+# A setting that must have this value. The tfvars file wins over the environment, so a changed
+# value also needs -var on the plan command line (none of these is secret).
+ui_value() { # <key> <value>
+  if ! has_ui_tfvar "$1"; then
+    ui_setting "$1" "$2" "$1 = \"$2\""
+  elif [ "$(ui_tfvar "$1")" != "$2" ]; then
+    UI_CHANGED_KEYS="$UI_CHANGED_KEYS $1"
+    printf '%s\t%s\n' "$1" "$1 = \"$2\"" >> "$TMP/ui-changed-lines"
   fi
+}
+# Whether break_glass_admins (which may span several lines) holds an address.
+has_break_glass() {
+  awk -F'"' '/^[[:space:]]*break_glass_admins[[:space:]]*=/ { on = 1 }
+    on { if (NF > 2) found = 1; if (index($0, "]")) exit } END { exit !found }' "$UI_TFVARS"
+}
+
+# Any problem with the UI stops the run: every UI check happens before the first change.
+ui_fail() { # <reason>
+  echo >&2
+  echo "Error: the UI cannot be upgraded: $1." >&2
+  echo "Nothing was changed. Fix this and run again, or upgrade only the backend now with --skip-ui." >&2
+  exit 1
+}
+# HTTP status of a read of the UI's image repository in Artifact Registry.
+registry_status() { # <path below the repository, or empty>
+  secret_curl "Authorization: Bearer $CLI_TOKEN" \
+    "https://artifactregistry.googleapis.com/v1/projects/$UI_PROJECT/locations/$UI_REGION/repositories/$UI_REPO$1" \
+    -o "$TMP/registry.json" -w '%{http_code}' 2>"$TMP/err" || true
+}
+# The image of this commit: is it there already, and if not, can it be built?
+image_checks() {
+  local sha status code missing api
+  # The tag names a commit, so the checkout must be exactly that commit.
+  git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || ui_fail "this directory is not a git checkout, so the UI image cannot be tagged with its commit"
+  status="$(git -C "$ROOT" status --porcelain 2>/dev/null)" || ui_fail "git status failed, so it is unknown what the UI image would contain"
+  [ -z "$status" ] || ui_fail "the checkout has uncommitted changes, so an image tag would name a commit it does not match (see git status)"
+  sha="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || true)"
+  [ -n "$sha" ] || ui_fail "cannot read the commit of this checkout"
+  UI_TAG="ui-multi-tenant-$sha"
+  UI_PROJECT="$(ui_tfvar project_id)"; UI_PROJECT="${UI_PROJECT:-$PROJECT}"
+  UI_REGION="$(ui_tfvar region)"; UI_REGION="${UI_REGION:-$REGION}"
+  UI_IMAGE="$UI_REGION-docker.pkg.dev/$UI_PROJECT/$UI_REPO/event-validator-ui:$UI_TAG"
+
+  code="$(registry_status "")"
+  [ "$code" = "200" ] || ui_fail "the Artifact Registry repository $UI_REPO cannot be read in $UI_REGION (HTTP ${code:-none})"
+  code="$(registry_status "/packages/event-validator-ui/tags/$UI_TAG")"
+  case "$code" in
+    200) okay "UI image $UI_TAG already exists: it is not built again"; return 0 ;;
+    404) NEED_BUILD=1 ;;
+    *) ui_fail "cannot check whether the image $UI_TAG exists (Artifact Registry, HTTP ${code:-none})" ;;
+  esac
+  api="$(gcloud services list --enabled --project="$UI_PROJECT" --filter=config.name=cloudbuild.googleapis.com --format='value(config.name)' 2>"$TMP/err")" \
+    || ui_fail "cannot check whether the Cloud Build API is enabled: $(head -c 200 "$TMP/err")"
+  [ "$api" = "cloudbuild.googleapis.com" ] || ui_fail "the Cloud Build API (cloudbuild.googleapis.com) is not enabled in $UI_PROJECT"
+  missing="$(missing_permissions "$CLI_TOKEN" project cloudbuild.builds.create)" \
+    || ui_fail "cannot check whether the gcloud account may run Cloud Build"
+  [ -z "$(echo $missing)" ] || ui_fail "the gcloud account lacks $(echo $missing) (Cloud Build)"
+  okay "UI image $UI_TAG can be built with Cloud Build"
+}
+
+if [ "$UI_FOUND" -eq 1 ] && [ "$SKIP_UI" -eq 0 ]; then
+  UI_UPGRADE=1
 fi
 
-# The UI part is optional: a problem in it skips the UI and the backend is still upgraded. (A UI plan
-# that would delete or recreate something still stops the whole run, and so does a mistyped address.)
-ui_skip() { # <reason>
-  UI_UPGRADE=0
-  UI_SKIPPED="$1"
-  warn "the UI is skipped: $1."
-  echo
-}
 ui_checks() {
   echo "UI"
+  [ -f "$UI_TFVARS" ] || ui_fail "there is no terraform_ui/terraform.tfvars"
+  image_checks
   # terraform_ui is applied with that module's own credentials, which may be another identity than
   # the backend's: check that they work and may update the Cloud Run service.
   local cred cred_path token who missing
   cred="$(ui_tfvar credentials_file)"
   if [ -n "$cred" ]; then
     case "$cred" in /*) cred_path="$cred" ;; "~/"*) cred_path="$HOME/${cred#\~/}" ;; *) cred_path="$UI_DIR/$cred" ;; esac
-    [ -f "$cred_path" ] || { ui_skip "credentials_file in terraform_ui/terraform.tfvars is $cred, but there is no such file"; return 0; }
+    [ -f "$cred_path" ] || ui_fail "credentials_file in terraform_ui/terraform.tfvars is $cred, but there is no such file"
     token="$(GOOGLE_APPLICATION_CREDENTIALS="$cred_path" gcloud auth application-default print-access-token 2>/dev/null || true)"
     who="key file $cred"
   else
     token="$(gcloud auth application-default print-access-token 2>/dev/null || true)"
     who="Application Default Credentials"
   fi
-  [ -n "$token" ] || { ui_skip "no token from the UI's Terraform credentials ($who)"; return 0; }
+  [ -n "$token" ] || ui_fail "no token from the UI's Terraform credentials ($who)"
   missing="$(missing_permissions "$token" project run.services.update)" \
-    || { ui_skip "cannot check the permissions of the UI's Terraform credentials ($who)"; return 0; }
-  [ -z "$(echo $missing)" ] || { ui_skip "the UI's Terraform credentials ($who) lack $(echo $missing)"; return 0; }
+    || ui_fail "cannot check the permissions of the UI's Terraform credentials ($who)"
+  [ -z "$(echo $missing)" ] || ui_fail "the UI's Terraform credentials ($who) lack $(echo $missing)"
   # Where the UI reads access.json from: its own settings.
   if [ -n "$(ui_tfvar schema_repo_name)" ]; then
-    command -v gh >/dev/null 2>&1 || { ui_skip "gh is required in GitHub mode but not installed"; return 0; }
+    command -v gh >/dev/null 2>&1 || ui_fail "gh is required in GitHub mode but not installed"
     ACCESS_MODE=repo
     ACCESS_TARGET="$(ui_tfvar schema_repo_owner)/$(ui_tfvar schema_repo_name)"
     ACCESS_BRANCH="$(ui_tfvar schema_repo_branch)"
@@ -485,7 +562,7 @@ ui_checks() {
   else
     ACCESS_MODE=bucket
     ACCESS_TARGET="$(ui_tfvar schemas_bucket)"
-    [ -n "$ACCESS_TARGET" ] || { ui_skip "schemas_bucket is not set in terraform_ui/terraform.tfvars"; return 0; }
+    [ -n "$ACCESS_TARGET" ] || ui_fail "schemas_bucket is not set in terraform_ui/terraform.tfvars"
   fi
   rc=0
   EV_ACCESS_BRANCH="$ACCESS_BRANCH" "$ROOT/ui-setup.sh" access-status "$ACCESS_MODE" "$ACCESS_TARGET" > "$TMP/access.log" 2>&1 || rc=$?
@@ -493,18 +570,40 @@ ui_checks() {
     0) ACCESS_STATE=present; okay "access.json exists (it is never changed by upgrade.sh)" ;;
     3) ACCESS_STATE=missing; okay "access.json does not exist yet" ;;
     4) ACCESS_STATE=invalid; warn "access.json exists but is not usable; with access control on, the UI lets only break-glass admins in. Repair it by hand." ;;
-    *) head -3 "$TMP/access.log" >&2; ui_skip "cannot check whether access.json exists (GitHub token or bucket access, see above)"; return 0 ;;
+    *) head -3 "$TMP/access.log" >&2; ui_fail "cannot check whether access.json exists (GitHub token or bucket access, see above)" ;;
   esac
   CURRENT_ACCESS_CONTROL="$(ui_tfvar access_control)"
 
   # The first admin: --admin, or asked when it is needed and there is somebody to ask.
-  if [ "$APPLY" -eq 1 ] && [ "$ASSUME_YES" -ne 1 ] && [ -z "$ADMIN" ] && [ "$ACCESS_STATE" = "missing" ]; then
-    printf 'First admin email for access.json (Enter to skip): '
-    answer=""
-    read -r answer || true
-    echo
-    if [ -n "$answer" ]; then
-      ADMIN="$("$ROOT/ui-setup.sh" check-email "$answer")" || die "Nothing was changed."
+  if [ "$ACCESS_STATE" = "missing" ] && [ -z "$ADMIN" ]; then
+    if [ "$APPLY" -eq 1 ]; then
+      if [ "$ASSUME_YES" -ne 1 ]; then
+        printf 'First admin email for access.json: '
+        answer=""
+        read -r answer || true
+        echo
+        if [ -n "$answer" ]; then
+          ADMIN="$("$ROOT/ui-setup.sh" check-email "$answer")" || die "Nothing was changed."
+        fi
+      fi
+      [ -n "$ADMIN" ] || ui_fail "access.json does not exist and no first admin was given (--admin=<email>)"
+    else
+      warn "access.json does not exist: --apply asks for the first admin; without a terminal give --admin=<email>."
+    fi
+  fi
+
+  if [ "$ENABLE_AC" -eq 1 ]; then
+    # Access control checks the IAP token's audience, tested with direct IAP only. With the load
+    # balancer a wrong audience would lock everybody out, the break-glass admins included.
+    ! grep -q -E '^[[:space:]]*use_classic_load_balancer[[:space:]]*=[[:space:]]*"?true' "$UI_TFVARS" \
+      || ui_fail "access control cannot be turned on here: it has not been tested with the Classic Load Balancer (use_classic_load_balancer = true). Set access_control = \"enforced\" in terraform_ui/terraform.tfvars by hand once you have checked that sign-in works"
+    [ "$ACCESS_STATE" != "invalid" ] || ui_fail "access control cannot be turned on: access.json is not usable (it must list at least one admin)"
+    [ "$ACCESS_STATE" = "present" ] || [ -n "$ADMIN" ] \
+      || ui_fail "access control cannot be turned on: there is no access.json (give the first admin with --admin=<email>)"
+    if has_ui_tfvar break_glass_admins; then
+      has_break_glass || ui_fail "access control cannot be turned on: break_glass_admins in terraform_ui/terraform.tfvars is empty"
+    else
+      [ -n "$ADMIN" ] || ui_fail "access control cannot be turned on: break_glass_admins is not set (give --admin=<email>)"
     fi
   fi
 
@@ -527,8 +626,12 @@ ui_checks() {
     if [ -n "$KEY_UID" ]; then ui_setting validator_api_key_uid "$KEY_UID" "validator_api_key_uid  = \"$KEY_UID\""
     else warn "the uid of the API key was not found (gcloud services api-keys list): validator_api_key_uid is not set."; fi
   fi
-  # Never "enforced": turning access control on is the operator's own change.
-  has_ui_tfvar access_control || ui_setting access_control off 'access_control = "off"'
+  # "enforced" only on request: an upgrade must not change who gets in.
+  if [ "$ENABLE_AC" -eq 1 ]; then
+    ui_value access_control enforced
+  else
+    has_ui_tfvar access_control || ui_setting access_control off 'access_control = "off"'
+  fi
   if ! has_ui_tfvar break_glass_admins && [ -n "$ADMIN" ]; then
     ui_setting break_glass_admins "[\"$ADMIN\"]" "break_glass_admins = [\"$ADMIN\"]"
   fi
@@ -541,18 +644,21 @@ ui_checks() {
   if [ "$IMAGE_TAG" = "latest" ]; then
     warn "streamlit_image_tag is \"latest\": a new revision of the UI resolves it again and runs whatever image was pushed last."
   fi
+  ui_value streamlit_image_tag "$UI_TAG"
+  local vars=(-var "streamlit_image_tag=$UI_TAG")
+  [ "$ENABLE_AC" -eq 0 ] || vars+=(-var "access_control=enforced")
 
   terraform -chdir="$UI_DIR" init -input=false -no-color > "$TMP/ui-init.log" 2>&1 \
-    || { tail -20 "$TMP/ui-init.log" >&2; ui_skip "terraform init failed in terraform_ui"; return 0; }
+    || { tail -20 "$TMP/ui-init.log" >&2; ui_fail "terraform init failed in terraform_ui"; }
   set +e
-  terraform -chdir="$UI_DIR" plan -input=false -no-color -detailed-exitcode -out="$UI_PLAN" > "$TMP/ui-plan.log" 2>&1
+  terraform -chdir="$UI_DIR" plan -input=false -no-color -detailed-exitcode -out="$UI_PLAN" "${vars[@]}" > "$TMP/ui-plan.log" 2>&1
   PLAN_RC=$?
   set -e
-  [ "$PLAN_RC" -eq 0 ] || [ "$PLAN_RC" -eq 2 ] || { tail -30 "$TMP/ui-plan.log" >&2; ui_skip "terraform plan failed in terraform_ui"; return 0; }
-  terraform -chdir="$UI_DIR" show -json "$UI_PLAN" > "$TMP/ui-plan.json" 2>"$TMP/err" || { ui_skip "cannot read the saved UI plan"; return 0; }
+  [ "$PLAN_RC" -eq 0 ] || [ "$PLAN_RC" -eq 2 ] || { tail -30 "$TMP/ui-plan.log" >&2; ui_fail "terraform plan failed in terraform_ui"; }
+  terraform -chdir="$UI_DIR" show -json "$UI_PLAN" > "$TMP/ui-plan.json" 2>"$TMP/err" || ui_fail "cannot read the saved UI plan"
   jq -r '.resource_changes[]? | select(.change.actions != ["no-op"] and .change.actions != ["read"])
          | "\(.address)\t\(.change.actions | join(","))"' "$TMP/ui-plan.json" > "$TMP/ui-changes.tsv" 2>"$TMP/err" \
-    || { ui_skip "cannot read the saved UI plan (terraform show -json gave no valid JSON)"; return 0; }
+    || ui_fail "cannot read the saved UI plan (terraform show -json gave no valid JSON)"
   echo "  Terraform plan (terraform_ui, full):"
   UI_BLOCKED=""
   while IFS="$(printf '\t')" read -r address actions; do
@@ -574,6 +680,7 @@ ui_checks() {
     echo >&2
     echo "Error: the terraform_ui plan would delete or recreate:$UI_BLOCKED" >&2
     echo "Nothing was changed. Look at the plan by hand (terraform -chdir=terraform_ui plan) before applying it." >&2
+    echo "To upgrade only the backend now, run again with --skip-ui." >&2
     exit 1
   fi
   echo
@@ -661,21 +768,27 @@ echo "  schema workflows:   $WORKFLOWS_STATE$( [ "$NEED_WORKFLOWS" -eq 1 ] && ec
 echo "  tfvars:             $( [ -n "$MISSING_KEYS" ] && echo "add$MISSING_KEYS (default value, documents the setting)" || echo "complete" )"
 NEED_UI=0
 NEED_ACCESS=0
+UI_LATER="The UI was not upgraded (--skip-ui). If this installation has one, upgrade it later with ./upgrade.sh --apply (without --skip-ui) from the directory it was installed from."
 if [ "$UI_UPGRADE" -eq 1 ]; then
-  { [ "$UI_CHANGES" -gt 0 ] || [ -n "$UI_KEYS" ]; } && NEED_UI=1
+  { [ "$UI_CHANGES" -gt 0 ] || [ -n "$UI_KEYS$UI_CHANGED_KEYS" ] || [ "$NEED_BUILD" -eq 1 ]; } && NEED_UI=1
   [ "$ACCESS_STATE" = "missing" ] && [ -n "$ADMIN" ] && NEED_ACCESS=1
   echo "  UI:                 $( [ "$NEED_UI" -eq 1 ] && echo "$UI_CHANGES change(s), listed above; confirmed separately" || echo "up to date" )"
-  echo "  UI tfvars:          $( [ -n "$UI_KEYS" ] && echo "add$UI_KEYS" || echo "complete" )"
+  echo "  UI image:           $UI_TAG $( [ "$NEED_BUILD" -eq 1 ] && echo "(built with Cloud Build before any change)" || echo "(already exists, not built again)" )"
+  echo "  UI tfvars:          $( [ -n "$UI_KEYS$UI_CHANGED_KEYS" ] && echo "${UI_KEYS:+add$UI_KEYS}${UI_KEYS:+${UI_CHANGED_KEYS:+; }}${UI_CHANGED_KEYS:+change$UI_CHANGED_KEYS}" || echo "complete" )"
   if [ "$NEED_ACCESS" -eq 1 ]; then
     echo "  access.json:        created with the admin $ADMIN"
   elif [ "$ACCESS_STATE" = "missing" ]; then
-    echo "  access.json:        missing, not created (give the first admin: --admin=<email>)"
+    echo "  access.json:        missing (--apply needs the first admin: --admin=<email>)"
   else
     echo "  access.json:        $ACCESS_STATE, not changed"
   fi
-  echo "  access control:     ${CURRENT_ACCESS_CONTROL:-off} (upgrade.sh never turns it on)"
-elif [ "$UI_FOUND" -eq 1 ]; then
-  echo "  UI:                 not updated: $UI_SKIPPED (see UPGRADING.md)"
+  if [ "$ENABLE_AC" -eq 1 ] && [ "$CURRENT_ACCESS_CONTROL" != "enforced" ]; then
+    echo "  access control:     ${CURRENT_ACCESS_CONTROL:-off} -> enforced (--enable-access-control)"
+  else
+    echo "  access control:     ${CURRENT_ACCESS_CONTROL:-off}, not changed"
+  fi
+elif [ "$SKIP_UI" -eq 1 ]; then
+  echo "  UI:                 not updated (--skip-ui)"
 fi
 [ "$WARNINGS" -gt 0 ] && echo "  warnings:           $WARNINGS (see Checks)"
 echo
@@ -693,22 +806,45 @@ if [ "$NEED_BACKEND" -eq 0 ] && [ "$NEED_UI" -eq 0 ] && [ "$NEED_ACCESS" -eq 0 ]
   # reporting success. Safe in a dry run: the deployed validator is the current one (no Terraform
   # change), so the dry-run requests write nothing.
   final_check || die "Nothing needed changing, but the installation fails the final check (see above). If only the gateway failed, it may still be spreading a new configuration: wait a few minutes and run upgrade.sh again."
+  [ "$SKIP_UI" -eq 0 ] || echo "$UI_LATER"
   exit 0
 fi
 
 if [ "$APPLY" -ne 1 ]; then
   echo "Dry run: nothing was changed. Run again with --apply to make these changes."
+  [ "$SKIP_UI" -eq 0 ] || echo "$UI_LATER"
   exit 0
 fi
 
-# A UI-only update has its own question (step 6 below); no need to ask twice.
+# A UI-only update has its own question (below); no need to ask twice.
 if [ "$ASSUME_YES" -ne 1 ] && { [ "$NEED_BACKEND" -eq 1 ] || [ "$NEED_ACCESS" -eq 1 ]; }; then
   printf 'Make these changes in project %s? [y/N] ' "$PROJECT"
   answer=""
   read -r answer || true
   case "$answer" in y|Y|yes|YES) ;; *) echo "Aborted: nothing was changed."; exit 1 ;; esac
 fi
+# The UI question comes now too: the image is built before the first change, and only if wanted.
+UI_DECLINED=0
+if [ "$NEED_UI" -eq 1 ] && [ "$ASSUME_YES" -ne 1 ]; then
+  printf 'Apply the terraform_ui plan shown above (the UI gets a new revision)? [y/N] '
+  answer=""
+  read -r answer || true
+  case "$answer" in y|Y|yes|YES) ;; *) UI_DECLINED=1 ;; esac
+fi
 echo
+
+# Building and pushing an image changes nothing in the installation, so it comes first: a failed
+# build stops the run here.
+if [ "$NEED_BUILD" -eq 1 ] && [ "$UI_DECLINED" -eq 0 ]; then
+  echo "UI image"
+  echo "  building $UI_TAG with Cloud Build (this takes a few minutes)..."
+  gcloud builds submit --project="$UI_PROJECT" --region="$UI_REGION" --tag "$UI_IMAGE" "$ROOT/streamlit_ev" > "$TMP/build.log" 2>&1 \
+    || { tail -30 "$TMP/build.log" >&2; echo >&2
+         echo "Error: the UI image could not be built. Nothing was changed. Fix this and run again, or upgrade only the backend now with --skip-ui." >&2
+         exit 1; }
+  okay "built $UI_IMAGE"
+  echo
+fi
 
 # ---------------------------------------------------------------------------------------------
 # 4. Backups, before the first change.
@@ -807,28 +943,39 @@ if [ "$NEED_ACCESS" -eq 1 ]; then
   echo
 fi
 
-UI_DECLINED=0
+# Without a usable access list nothing may turn access control on.
+if [ "$ACCESS_FAILED" -eq 1 ] && [ "$ENABLE_AC" -eq 1 ]; then
+  restore_hint
+  die "access.json could not be created (see above), so the UI was not updated and access control was not turned on. The backend is already upgraded."
+fi
+
 if [ "$NEED_UI" -eq 1 ]; then
   echo "UI update"
-  answer=y
-  if [ "$ASSUME_YES" -ne 1 ]; then
-    printf 'Apply the terraform_ui plan shown above (the UI gets a new revision)? [y/N] '
-    answer=""
-    read -r answer || true
+  if [ "$UI_DECLINED" -eq 1 ]; then
+    echo "  skipped: the UI and terraform_ui/terraform.tfvars are unchanged"
+  else
+    # The saved plan carries the new values (-var), so tfvars are written only after it applied: a
+    # failed apply must not leave tfvars saying something the live UI does not have (a later run
+    # would then report "not changed" and still apply it, access control included).
+    if [ "$UI_CHANGES" -gt 0 ]; then
+      terraform -chdir="$UI_DIR" apply -input=false -no-color "$UI_PLAN" > "$TMP/ui-apply.log" 2>&1 \
+        || { tail -30 "$TMP/ui-apply.log" >&2; echo >&2; restore_hint; die "terraform apply failed in terraform_ui, terraform_ui/terraform.tfvars is unchanged. The backend is already upgraded."; }
+      okay "UI: $UI_CHANGES change(s) applied"
+    fi
+    if [ -n "$UI_CHANGED_KEYS" ]; then
+      # Replaced in place (cat keeps the file's permissions).
+      while IFS="$(printf '\t')" read -r key line; do
+        awk -v k="$key" -v l="$line" '!done && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print l; done = 1; next } { print }' \
+          "$UI_TFVARS" > "$TMP/ui-tfvars"
+        cat "$TMP/ui-tfvars" > "$UI_TFVARS"
+      done < "$TMP/ui-changed-lines"
+      okay "terraform_ui/terraform.tfvars: changed$UI_CHANGED_KEYS"
+    fi
+    if [ -n "$UI_KEYS" ]; then
+      { echo ""; echo "# Added by upgrade.sh on $STAMP."; cat "$TMP/ui-lines"; } >> "$UI_TFVARS"
+      okay "terraform_ui/terraform.tfvars: added$UI_KEYS"
+    fi
   fi
-  case "$answer" in
-    y|Y|yes|YES)
-      if [ -n "$UI_KEYS" ]; then
-        { echo ""; echo "# Added by upgrade.sh on $STAMP."; cat "$TMP/ui-lines"; } >> "$UI_TFVARS"
-        okay "terraform_ui/terraform.tfvars: added$UI_KEYS"
-      fi
-      if [ "$UI_CHANGES" -gt 0 ]; then
-        terraform -chdir="$UI_DIR" apply -input=false -no-color "$UI_PLAN" > "$TMP/ui-apply.log" 2>&1 \
-          || { tail -30 "$TMP/ui-apply.log" >&2; echo >&2; restore_hint; die "terraform apply failed in terraform_ui. The backend is already upgraded."; }
-        okay "UI: $UI_CHANGES change(s) applied"
-      fi ;;
-    *) UI_DECLINED=1; echo "  skipped: the UI and terraform_ui/terraform.tfvars are unchanged" ;;
-  esac
   echo
 fi
 
@@ -839,10 +986,6 @@ fi
 echo "Upgrade done."
 echo "Backups: backups/$STAMP/$( [ -n "$SNAPSHOT_REF" ] && echo " and snapshot $SNAPSHOT_REF (7 days)")."
 [ -n "$PR_LINE" ] && echo "Merge the workflow pull request, otherwise workspace folders do not reach the bucket. $PR_LINE"
-if [ "$UI_UPGRADE" -eq 1 ]; then
-  [ "$UI_DECLINED" -eq 1 ] && echo "UI: not updated. Run ./upgrade.sh --apply again when you are ready."
-  echo "UI image: upgrade.sh does not build it. To run the new UI code, build and push it (terraform -chdir=terraform_ui output streamlit_build_command)."
-elif [ "$UI_FOUND" -eq 1 ]; then
-  echo "UI: update it separately (UPGRADING.md): $UI_SKIPPED."
-fi
+if [ "$UI_DECLINED" -eq 1 ]; then echo "UI: not updated. Run ./upgrade.sh --apply again when you are ready."; fi
+[ "$SKIP_UI" -eq 0 ] || echo "$UI_LATER"
 exit 0

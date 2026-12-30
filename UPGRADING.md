@@ -8,21 +8,31 @@ below cover what is settled so far.
 ```bash
 ./upgrade.sh                                   # checks and shows the plans, changes nothing
 ./upgrade.sh --apply --admin=admin@example.com # backs up, then applies after confirmation
+./upgrade.sh --apply --skip-ui                 # backend only, the UI stays as it is
+./upgrade.sh --apply --enable-access-control   # also turns access control on (see below)
 ```
 
 It updates the backend (log table before the function, targeted resources only), opens a pull request
 with the new workflows in GitHub mode (merge it, or workspace folders are not synced), and then, if
-`terraform_ui` has its state and tfvars in this checkout, updates the UI as step 8:
+there is a UI, updates it as step 8:
 
-- **`access.json` is created once**, only when it is missing and a first admin is given (`--admin`, or
-  the prompt). An existing file is never changed, even if it is broken.
-- After a **second confirmation**, the missing UI settings are appended to
+- **The UI image is built with Cloud Build**, tagged `ui-multi-tenant-<commit>`, and
+  `streamlit_image_tag` in `terraform_ui/terraform.tfvars` is changed to that tag. It is built right
+  after the confirmations, before anything else changes; an image that already exists is not built
+  again. The checkout must be a git checkout without uncommitted changes, the Cloud Build API must be
+  enabled and your gcloud account must be allowed to run builds.
+- **`access.json` is created once**, only when it is missing, with the first admin from `--admin` or
+  the prompt. An existing file is never changed, even if it is broken. With `--apply`, a missing file
+  and no admin stops the run.
+- The UI has a **second confirmation**. After it, the UI settings are written to
   `terraform_ui/terraform.tfvars` and the full `terraform_ui` plan shown before is applied.
-- **Access control is never turned on** by the script; it adds `access_control = "off"`.
-- **The UI image is not built.** The new pages only appear after you build and push the image (see
-  `terraform -chdir=terraform_ui output streamlit_build_command`, or "Build and Deploy" in the README)
-  and deploy a new revision. The new image contains a new dependency, so reusing the old one is not
-  enough. With `streamlit_image_tag = "latest"` any new revision runs the image pushed last.
+- **Access control is not turned on** unless you pass `--enable-access-control`; without it a missing
+  setting is added as `access_control = "off"`.
+
+**If the UI cannot be upgraded, nothing is upgraded.** All UI checks run before the first change, and
+the script stops with the reason. Run it from the directory the UI was installed from (the one with
+`terraform_ui/terraform.tfstate` and `terraform.tfvars`), or use `--skip-ui` to upgrade the backend
+only and do the UI later with a run without that flag. An installation without a UI needs no flag.
 
 Note that `./install.sh --reinstall` is not an upgrade: it rewrites the `terraform.tfvars` files.
 
@@ -30,16 +40,22 @@ Note that `./install.sh --reinstall` is not an upgrade: it rewrites the `terrafo
 
 Read "Access Control" in the README first. Then:
 
-1. Upgrade and deploy the new UI image, with `access_control = "off"`.
+1. Upgrade (this builds and deploys the new UI), with `access_control = "off"`.
 2. Make sure `access.json` exists and fill in members on the Workspaces page (merge the pull requests).
 3. Confirm that the IAP audience the app expects (`IAP_AUDIENCE`, set by Terraform) is the one IAP
    really sends for your setup (direct IAP or load balancer). If it is wrong, **nobody** gets in,
    break-glass admins included. A way to check while access control is still off: save something on a
    test branch and look at the commit; its `Changed-by:` line must show your address, not
    `unknown (access control off)`. (GCS mode: the `changed-by` metadata of a saved object.)
-4. Set `access_control = "enforced"` and `break_glass_admins` (also listed in `authorized_users`) in
-   `terraform_ui/terraform.tfvars`, run `terraform apply` there, and sign in. To go back, set `"off"`
-   and apply again.
+4. Run `./upgrade.sh --apply --enable-access-control --admin=<email>` and sign in. It needs an
+   `access.json` with at least one admin (or creates it from `--admin`) and `break_glass_admins`
+   (set from `--admin` when missing; list that person in `authorized_users` too). By hand instead:
+   set both in `terraform_ui/terraform.tfvars` and run `terraform apply` there. To go back, set
+   `"off"` and apply again. With the Classic Load Balancer (`use_classic_load_balancer = true`) the
+   flag refuses: access control has been tested with direct IAP only, so turn it on by hand there,
+   after step 3 shows that the app recognises you.
+
+New installations have access control on by default (`install.sh` asks).
 
 ## Reserved workspace ids and branch prefixes
 

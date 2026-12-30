@@ -128,6 +128,10 @@ case "$*" in
     [ -n "${STUB_ACCESS:-}" ] || { echo "ERROR: (gcloud.storage.ls) One or more URLs matched no objects." >&2; exit 1; } ;;
   "storage cat "*) printf '%s' "$STUB_ACCESS" ;;
   "storage cp "*) cp "$4" "$STUB_LOG.uploaded" ;;
+  "services list --enabled "*)
+    [ -z "${STUB_SERVICES_FAIL:-}" ] || { echo "ERROR: 403 denied" >&2; exit 1; }
+    [ -n "${STUB_NO_CLOUDBUILD:-}" ] || echo "cloudbuild.googleapis.com" ;;
+  "builds submit "*) [ -z "${STUB_BUILD_FAIL:-}" ] || { echo "ERROR: build step 2 broke" >&2; exit 1; }; echo "built" ;;
   "projects describe "*) echo "${STUB_PROJECT_SEEN:-demo-project}" ;;
   "functions describe "*)
     [ -z "${STUB_FN_MISSING:-}" ] || exit 1
@@ -172,6 +176,10 @@ case "$url" in
   https://cloudresourcemanager.googleapis.com/*|https://bigquery.googleapis.com/*|https://iam.googleapis.com/*)
     if [ -n "${STUB_PERM_ERROR:-}" ]; then body='{"error":{"code":403,"message":"denied"}}'
     else body="$(jq -c --arg deny "${STUB_DENY:-}" '{permissions: [.permissions[] | select(. != $deny)]}' "$data")"; fi ;;
+  https://artifactregistry.googleapis.com/*/tags/*)
+    code="${STUB_IMAGE_CODE:-404}"; body='{}' ;;
+  https://artifactregistry.googleapis.com/*)
+    code="${STUB_REPO_CODE:-200}"; body='{}' ;;
   https://storage.googleapis.com/*)
     asked="$(printf '%s' "${url#*\?}" | tr '&' '\n' | sed -n 's/^permissions=//p')"
     body="$(printf '%s\n' "$asked" | jq -R -s -c --arg deny "${STUB_DENY:-}" '{kind: "storage#testIamPermissionsResponse", permissions: [split("\n")[] | select(. != "" and . != $deny)]}')" ;;
@@ -266,7 +274,7 @@ EOF
         STUB_RUN_FAIL STUB_RUN_UI STUB_PERM_ERROR STUB_DENY STUB_GW_WS STUB_GW_OLD STUB_GH_EXPIRY STUB_NOT_GIT \
         STUB_DIRTY STUB_TAG STUB_BRANCH STUB_WF_FAIL STUB_WF_CURRENT STUB_GW_FAIL_TIMES STUB_OPEN_PR STUB_PULLS_FAIL STDIN \
         STUB_UI_PLAN STUB_UI_APPLY_FAIL STUB_NO_KEY_UID STUB_GCS_DENIED STUB_ACCESS STUB_PUT_FAIL \
-        STUB_UI_PLAN_FAIL STUB_UI_TOKEN_EXPIRED
+        STUB_UI_PLAN_FAIL STUB_UI_TOKEN_EXPIRED STUB_SERVICES_FAIL STUB_NO_CLOUDBUILD STUB_BUILD_FAIL STUB_IMAGE_CODE STUB_REPO_CODE
 }
 
 # run <args...>: output in $OUT, exit code in $RC, calls in $T/log.
@@ -299,7 +307,7 @@ check "--dry-run is the same" 'reset; run --dry-run; [ $RC -eq 0 ] && no_change'
 
 echo "apply: backups first, then the saved plan, clustering, tfvars, PR, final check"
 reset; mkdir -p "$T/root/terraform_ui"; cp "$T/fix/state-ui.json" "$T/root/terraform_ui/terraform.tfstate"
-run --apply --yes
+run --apply --yes --skip-ui
 check "exit 0" '[ $RC -eq 0 ]'
 check "says done" 'echo "$OUT" | grep -q "Upgrade done"'
 check "snapshot with 7-day expiry and no_clobber" 'grep "^bq .* cp " "$T/log" | grep -q -- "--snapshot --no_clobber --expiration=604800 demo-project:event_data_dataset.event_data_table demo-project:event_data_dataset.event_data_table_backup_"'
@@ -314,7 +322,7 @@ check "local backup with tfvars and states of both modules" '[ "$(ls "$T/root/ba
 check "backup files are 600, directories 700" 'for f in "$T/root/backups/"*/*; do [ "$(mode "$f")" = 600 ] || exit 1; done; [ "$(mode "$T/root/backups")" = 700 ] && [ "$(mode "$(ls -d "$T/root/backups/"*/)")" = 700 ]'
 check "the backup holds the tfvars before the change" '! grep -q LOG_ACTUAL_VALUES_FLAG "$T/root/backups/"*/terraform_backend-terraform.tfvars'
 check "final check on both gateway paths" 'echo "$OUT" | grep -q "answer on /eventsValidator (workspace default)" && echo "$OUT" | grep -q "answer on /eventsValidator/upgrade-check (workspace upgrade-check)"'
-check "UI found and left for a separate step" 'echo "$OUT" | grep -q "UI: found" && echo "$OUT" | grep -q "UI: update it separately"'
+check "UI found, skipped on request and reported at the end" 'echo "$OUT" | grep -q "UI: found, skipped" && echo "$OUT" | grep -q "The UI was not upgraded (--skip-ui)"'
 check "no Cloud Run permission asked of the backend's credentials (the UI has its own)" '! grep -q "run.services.update" "$T/log.curlcfg"'
 
 echo "secrets never reach the output or any command line"
@@ -379,7 +387,10 @@ reset; run
 check "no UI state, no service: backend only" 'echo "$OUT" | grep -q "UI: none"'
 check "the service list uses the all-regions endpoint" 'grep -q "url = \"https://run.googleapis.com/apis/serving.knative.dev/v1/namespaces/demo-project/services\"" "$T/log.curlcfg"'
 reset; STUB_RUN_UI=1 run
-check "service without state: warns, cannot upgrade it from here" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "no Terraform state in terraform_ui"'
+check "service without state: stops before anything, with the way out" '[ $RC -eq 1 ] && no_change && echo "$OUT" | grep -q -F "The UI service event-validator-ui exists, but this directory has no terraform_ui/terraform.tfstate, so the UI cannot be upgraded from here. Run ./upgrade.sh from the directory the UI was installed from (the one with terraform_ui/terraform.tfstate), or copy that state file into terraform_ui/ here. To upgrade only the backend now, run again with --skip-ui." && echo "$OUT" | grep -q "Nothing was changed"'
+check "and before the plan" '[ "$(called "^terraform .* plan")" -eq 0 ]'
+reset; STUB_RUN_UI=1 run --apply --yes --skip-ui
+check "service without state, --skip-ui: the backend is upgraded" '[ $RC -eq 0 ] && [ "$(called "terraform_backend apply")" -eq 1 ] && [ "$(called "run.googleapis|terraform_ui")" -eq 0 ] && ! grep -q "run.googleapis" "$T/log.curlcfg"'
 reset; STUB_RUN_FAIL=1 run
 check "service list fails: stops instead of guessing" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Cannot check whether a UI exists"'
 
@@ -567,11 +578,12 @@ EOF
 gcs_ui() { sed -i.bak '/schema_repo_name/d' "$T/root/terraform_backend/terraform.tfvars" "$T/root/terraform_ui/terraform.tfvars"; }
 uitfvars() { cat "$T/root/terraform_ui/terraform.tfvars"; }
 ui_applies() { called '^terraform -chdir=.*terraform_ui apply'; }
-no_ui_change() { [ "$(ui_applies)" -eq 0 ] && ! uitfvars | grep -q -E "access_control|validator_" && [ ! -e "$T/log.put" ] && [ ! -e "$T/log.uploaded" ]; }
+no_ui_change() { [ "$(ui_applies)" -eq 0 ] && ! uitfvars 2>/dev/null | grep -q -E "access_control|validator_|ui-multi-tenant" && [ ! -e "$T/log.put" ] && [ ! -e "$T/log.uploaded" ]; }
 yes_no() { printf '%s\n' "$@" > "$T/answer"; }
-# The backend was upgraded, the UI was left alone and reported with this reason.
-ui_skipped() { [ "$(called "terraform_backend apply")" -eq 1 ] && no_ui_change \
-  && echo "$OUT" | grep -q "UI: update it separately.*$1" && echo "$OUT" | grep -q "warning: the UI is skipped"; }
+builds() { called '^gcloud builds submit'; }
+# The run stopped before any change, named this reason and offered --skip-ui.
+ui_stops() { [ $RC -eq 1 ] && no_change && no_ui_change && [ "$(builds)" -eq 0 ] \
+  && echo "$OUT" | grep -q "the UI cannot be upgraded: .*$1" && echo "$OUT" | grep -q "Nothing was changed.*--skip-ui"; }
 
 echo "step 8, dry run: the UI plan is shown, nothing is written"
 reset_ui; run --admin=boss@example.com
@@ -591,11 +603,11 @@ check "UI plan applied from the saved file" '[ "$(ui_applies)" -eq 1 ] && grep -
 check "no full apply in terraform_backend" '! grep "terraform_backend apply" "$T/log" | grep -v -q upgrade.tfplan'
 check "UI after the backend" '[ "$(line_of "terraform_ui apply")" -gt "$(line_of "terraform_backend apply")" ]'
 check "tfvars gets the settings" 'uitfvars | grep -q "^validator_gateway_host = \"gw.example.test\"" && uitfvars | grep -q "^validator_api_key      = \"FAKE-API-KEY-999\"" && uitfvars | grep -q "^validator_api_key_uid  = \"11111111-" && uitfvars | grep -q "^access_control = \"off\"" && uitfvars | grep -q "^break_glass_admins = \[\"boss@example.com\"\]"'
-check "access control is never enforced" '! uitfvars | grep -q enforced'
+check "access control is not enforced without the flag" '! uitfvars | grep -q enforced'
 check "access.json created with the admin, lower case" 'jq -r .content "$T/log.put" | base64 -d | jq -e ".admins == [\"boss@example.com\"] and .version == 1" >/dev/null'
 check "commit on main, marked as the installer, no sha" 'jq -e ".branch == \"main\" and (.message | contains(\"Changed-by: installer\")) and (has(\"sha\") | not)" "$T/log.put" >/dev/null'
 check "the UI tfvars backup is from before the change" '! grep -q access_control "$T/root/backups/"*/terraform_ui-terraform.tfvars'
-check "says the image is not built" 'echo "$OUT" | grep -q "UI image: upgrade.sh does not build it"'
+check "the tfvars tag is the new image, on one line" 'uitfvars | grep -q "^streamlit_image_tag = \"ui-multi-tenant-abc1234\"" && [ "$(uitfvars | grep -c streamlit_image_tag)" -eq 1 ]'
 
 echo "access.json that exists is never written"
 reset_ui; STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --admin=other@example.com
@@ -610,7 +622,7 @@ check "created with generation 0" '[ $RC -eq 0 ] && grep -q "^gcloud storage cp 
 reset_ui; gcs_ui; STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --admin=boss@example.com
 check "existing object: no upload" '[ $RC -eq 0 ] && [ "$(called "^gcloud storage cp")" -eq 0 ]'
 reset_ui; gcs_ui; STUB_GCS_DENIED=1 run --apply --yes --admin=boss@example.com
-check "cannot tell whether it exists: UI skipped, backend upgraded" '[ $RC -eq 0 ] && ui_skipped "cannot check whether access.json exists"'
+check "cannot tell whether it exists: stops before any change" 'ui_stops "cannot check whether access.json exists"'
 
 echo "confirmation of step 8"
 reset_ui; yes_no y n; STDIN="$T/answer" run --apply --admin=boss@example.com
@@ -627,7 +639,13 @@ check "without --admin the first admin is asked" '[ $RC -eq 0 ] && echo "$OUT" |
 reset_ui; yes_no "not-an-email" y y; STDIN="$T/answer" run --apply
 check "a bad address stops before any change" '[ $RC -eq 1 ] && no_change && no_ui_change'
 reset_ui; run --apply --yes
-check "--yes without --admin: no access.json, says how" '[ $RC -eq 0 ] && [ ! -e "$T/log.put" ] && echo "$OUT" | grep -q -- "--admin=<email>" && ! uitfvars | grep -q break_glass'
+check "--yes without --admin and no access.json: stops, says how" 'ui_stops "no first admin was given (--admin=<email>)"'
+reset_ui; yes_no ""; STDIN="$T/answer" run --apply
+check "no answer to the admin question: stops" 'ui_stops "no first admin was given"'
+reset_ui; run
+check "the same in a dry run: a warning only" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "give --admin=<email>" && no_change && no_ui_change'
+reset_ui; STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
+check "access.json exists: --yes needs no --admin, no break_glass_admins added" '[ $RC -eq 0 ] && ! uitfvars | grep -q break_glass'
 for bad in "user:boss@example.com" "*@example.com" "boss@localhost" "zażółć@example.com" ""; do
   reset_ui; run --apply --yes "--admin=$bad"
   check "--admin='$bad' rejected before anything is called" '[ $RC -eq 2 ] && [ ! -s "$T/log" ]'
@@ -653,33 +671,36 @@ STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --admin=other@example.com
 check "existing entries are not changed or duplicated" '[ $RC -eq 0 ] && [ "$(uitfvars | grep -c access_control)" -eq 1 ] && [ "$(uitfvars | grep -c break_glass)" -eq 1 ] && uitfvars | grep -q OLD-KEY'
 check "a different API key is reported without printing it" 'echo "$OUT" | grep -q "differs from the backend" && ! echo "$OUT" | grep -q -E "OLD-KEY|FAKE-API-KEY"'
 reset_ui; printf 'LOG_ACTUAL_VALUES_FLAG = true\n' >> "$T/root/terraform_backend/terraform.tfvars"
+sed -i.bak 's/"v2.0.0"/"ui-multi-tenant-abc1234"/' "$T/root/terraform_ui/terraform.tfvars"
 printf 'access_control = "off"\nvalidator_gateway_host = "gw.example.test"\nvalidator_api_key = "FAKE-API-KEY-999"\nvalidator_api_key_uid = "u"\n' >> "$T/root/terraform_ui/terraform.tfvars"
-STUB_UI_PLAN=ui-none STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
+STUB_IMAGE_CODE=200 STUB_UI_PLAN=ui-none STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
 check "all current: nothing to upgrade, no apply" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "Nothing to upgrade" && [ "$(ui_applies)" -eq 0 ]'
-STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
+STUB_IMAGE_CODE=200 STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
 check "only the UI differs: only the UI is applied" '[ $RC -eq 0 ] && [ "$(ui_applies)" -eq 1 ] && [ "$(called "terraform_backend apply")" -eq 0 ]'
 
 echo "failures"
 reset_ui; STUB_UI_APPLY_FAIL=1 run --apply --yes --admin=boss@example.com
 check "UI apply fails: message and backups" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "terraform apply failed in terraform_ui" && echo "$OUT" | grep -q "Backups:"'
+reset_ui; STUB_UI_APPLY_FAIL=1 STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --enable-access-control --admin=boss@example.com
+check "UI apply fails: tfvars untouched, so a later run cannot turn access control on unannounced" '[ $RC -eq 1 ] && ! uitfvars | grep -q -E "enforced|ui-multi-tenant" && uitfvars | grep -q "^streamlit_image_tag = \"v2.0.0\""'
 reset_ui; STUB_PUT_FAIL=1 run --apply --yes --admin=boss@example.com
 check "access.json cannot be written (protected branch): UI still done, exit 1" '[ $RC -eq 1 ] && [ "$(ui_applies)" -eq 1 ] && echo "$OUT" | grep -q "through a pull request"'
-reset_ui; STUB_NO_KEY_UID=1 run --apply --yes
+reset_ui; STUB_NO_KEY_UID=1 run --apply --yes --admin=boss@example.com
 check "no key uid: warning, the rest is added" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "uid of the API key was not found" && ! uitfvars | grep -q validator_api_key_uid'
 reset; cp "$T/fix/state-ui.json" "$T/root/terraform_ui/terraform.tfstate"; run --apply --yes --admin=boss@example.com
-check "UI state without tfvars: not touched" '[ $RC -eq 0 ] && [ "$(ui_applies)" -eq 0 ] && echo "$OUT" | grep -q "no terraform_ui/terraform.tfvars"'
+check "UI state without tfvars: stops" 'ui_stops "there is no terraform_ui/terraform.tfvars"'
 reset_ui; STUB_DENY=run.services.update run
-check "UI credentials without Cloud Run rights: the UI is skipped, the backend still checked" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "the UI is skipped: the UI.s Terraform credentials (Application Default Credentials) lack run.services.update" && [ "$(ui_applies)" -eq 0 ]'
+check "UI credentials without Cloud Run rights: stops" 'ui_stops "Terraform credentials (Application Default Credentials) lack run.services.update"'
 reset_ui; run
 check "UI credentials are checked for Cloud Run" 'grep -q "^BODY https://cloudresourcemanager.googleapis.com/v1/projects/demo-project:testIamPermissions .*run.services.update" "$T/log.curlcfg"'
 reset; run --apply --yes --admin=boss@example.com
 check "no UI: no access.json, no UI plan" '[ $RC -eq 0 ] && [ ! -e "$T/log.put" ] && [ "$(called "terraform_ui")" -eq 0 ]'
 
-echo "a problem in the UI part skips the UI, not the backend"
+echo "a problem in the UI part stops before any change"
 # Backend without GitHub, UI with a repository: the UI's own token is the one that is used.
 reset_ui; sed -i.bak '/schema_repo_name/d' "$T/root/terraform_backend/terraform.tfvars"
 STUB_UI_TOKEN_EXPIRED=1 run --apply --yes --admin=boss@example.com
-check "expired UI token" '[ $RC -eq 0 ] && ui_skipped "cannot check whether access.json exists" && ! echo "$OUT" | grep -q ghp_'
+check "expired UI token" 'ui_stops "cannot check whether access.json exists" && ! echo "$OUT" | grep -q ghp_'
 # A PATH with everything the script needs except gh.
 mkdir -p "$T/nogh"
 for tool in bash env dirname mktemp rm awk grep sed head tail tr cat cp mkdir chmod basename date sort ls jq base64 sleep wc stat; do
@@ -688,11 +709,104 @@ done
 for tool in terraform gcloud bq curl git; do ln -sf "$T/bin/$tool" "$T/nogh/$tool"; done
 reset_ui; sed -i.bak '/schema_repo_name/d' "$T/root/terraform_backend/terraform.tfvars"
 RUN_PATH="$T/nogh" run --apply --yes --admin=boss@example.com
-check "missing gh" '[ $RC -eq 0 ] && ui_skipped "gh is required"'
+check "missing gh" 'ui_stops "gh is required"'
+reset_ui; gcs_ui; sed -i.bak '/schemas_bucket/d' "$T/root/terraform_ui/terraform.tfvars"; run --apply --yes --admin=boss@example.com
+check "schemas_bucket missing" 'ui_stops "schemas_bucket is not set"'
+reset_ui; printf 'credentials_file = "missing.json"\n' >> "$T/root/terraform_ui/terraform.tfvars"; run --apply --yes --admin=boss@example.com
+check "UI key file missing" 'ui_stops "but there is no such file"'
 reset_ui; STUB_UI_PLAN_FAIL=1 run --apply --yes --admin=boss@example.com
-check "failing UI plan" '[ $RC -eq 0 ] && ui_skipped "terraform plan failed in terraform_ui"'
+check "failing UI plan" 'ui_stops "terraform plan failed in terraform_ui"'
 reset_ui; STUB_UI_PLAN_FAIL=1 run
-check "failing UI plan, dry run: exit 0, nothing changed" '[ $RC -eq 0 ] && no_change && no_ui_change && echo "$OUT" | grep -q "UI:  *not updated: terraform plan failed"'
+check "failing UI plan stops the dry run too" 'ui_stops "terraform plan failed in terraform_ui"'
+cp "$T/bin/terraform" "$T/terraform.orig"
+sed -i.bak 's/^  init) \[ -z "${STUB_INIT_FAIL:-}" \]/  init) case "$1" in *terraform_ui) [ -z "${STUB_UI_INIT_FAIL:-}" ] || exit 1 ;; esac; [ -z "${STUB_INIT_FAIL:-}" ]/' "$T/bin/terraform"
+reset_ui; STUB_UI_INIT_FAIL=1 run --apply --yes --admin=boss@example.com
+check "failing UI init" 'ui_stops "terraform init failed in terraform_ui"'
+cp "$T/terraform.orig" "$T/bin/terraform"
+reset_ui; STUB_UI_PLAN=ui-delete run --apply --yes --admin=boss@example.com
+check "a destructive UI plan offers --skip-ui and builds nothing" '[ $RC -eq 1 ] && echo "$OUT" | grep -q -- "--skip-ui" && [ "$(builds)" -eq 0 ]'
+
+echo "the UI image: built once, before the first change"
+BUILD_LINE='^gcloud builds submit --project=demo-project --region=europe-west1 --tag europe-west1-docker.pkg.dev/demo-project/event-validator-ui-repo/event-validator-ui:ui-multi-tenant-abc1234 .*/streamlit_ev$'
+reset_ui; run --admin=boss@example.com
+check "dry run: names the tag, builds nothing" '[ $RC -eq 0 ] && [ "$(builds)" -eq 0 ] && echo "$OUT" | grep -q "UI image:  *ui-multi-tenant-abc1234 (built with Cloud Build before any change)"'
+check "the plan uses the new tag (-var beats the tfvars file)" 'grep "terraform_ui plan" "$T/log" | grep -q -- "-var streamlit_image_tag=ui-multi-tenant-abc1234"'
+reset_ui; run --apply --yes --admin=boss@example.com
+check "built with the commit tag" '[ $RC -eq 0 ] && grep -q "$BUILD_LINE" "$T/log" && [ "$(builds)" -eq 1 ]'
+check "built before the snapshot, both applies" '[ "$(line_of "^gcloud builds submit")" -lt "$(line_of "^bq .* cp ")" ] && [ "$(line_of "^gcloud builds submit")" -lt "$(line_of "terraform_backend apply")" ] && [ "$(line_of "^gcloud builds submit")" -lt "$(line_of "terraform_ui apply")" ]'
+reset_ui; yes_no y y; STDIN="$T/answer" run --apply --admin=boss@example.com
+check "built after both confirmations" '[ $RC -eq 0 ] && [ "$(builds)" -eq 1 ] && [ "$(echo "$OUT" | grep -n "Apply the terraform_ui plan" | cut -d: -f1)" -le "$(echo "$OUT" | grep -n "with Cloud Build (this takes" | cut -d: -f1)" ]'
+reset_ui; yes_no n; STDIN="$T/answer" run --apply --admin=boss@example.com
+check "aborted: nothing built" '[ "$(builds)" -eq 0 ]'
+reset_ui; yes_no y n; STDIN="$T/answer" run --apply --admin=boss@example.com
+check "UI declined: nothing built, tag unchanged" '[ $RC -eq 0 ] && [ "$(builds)" -eq 0 ] && uitfvars | grep -q "v2.0.0"'
+reset_ui; STUB_BUILD_FAIL=1 run --apply --yes --admin=boss@example.com
+check "failed build: nothing changed at all" '[ $RC -eq 1 ] && no_change && no_ui_change && [ "$(called "^terraform .* apply")" -eq 0 ] && [ "$(called "^bq .* (cp|update) ")" -eq 0 ]'
+check "failed build: says why and offers --skip-ui" 'echo "$OUT" | grep -q "build step 2 broke" && echo "$OUT" | grep -q "could not be built. Nothing was changed.*--skip-ui"'
+reset_ui; STUB_IMAGE_CODE=200 run --apply --yes --admin=boss@example.com
+check "the image exists: not built again, still set and applied" '[ $RC -eq 0 ] && [ "$(builds)" -eq 0 ] && echo "$OUT" | grep -q "already exists" && uitfvars | grep -q ui-multi-tenant-abc1234 && [ "$(ui_applies)" -eq 1 ]'
+check "no Cloud Build preflight then" '! grep -q "services list --enabled" "$T/log"'
+reset_ui; sed -i.bak '/streamlit_image_tag/d' "$T/root/terraform_ui/terraform.tfvars"; run --apply --yes --admin=boss@example.com
+check "no tag line yet: added" '[ $RC -eq 0 ] && uitfvars | grep -q "^streamlit_image_tag = \"ui-multi-tenant-abc1234\""'
+
+reset_ui; STUB_IMAGE_CODE=200 STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
+sed -i.bak 's/abc1234/0000000/' "$T/root/terraform_ui/terraform.tfvars"; rm -f "$T/log"
+STUB_UI_PLAN=ui-none STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
+check "nothing to change but the image is missing: built, not 'nothing to upgrade'" '[ $RC -eq 0 ] && [ "$(builds)" -eq 1 ] && ! echo "$OUT" | grep -q "Nothing to upgrade"'
+
+echo "Cloud Build preflight"
+reset_ui; STUB_DIRTY=1 run --apply --yes --admin=boss@example.com
+check "dirty checkout: no build, no tag claiming a commit" 'ui_stops "uncommitted changes"'
+reset_ui; STUB_NOT_GIT=1 run --apply --yes --admin=boss@example.com
+check "not a git checkout" 'ui_stops "not a git checkout"'
+reset_ui; STUB_NO_CLOUDBUILD=1 run --apply --yes --admin=boss@example.com
+check "Cloud Build API off" 'ui_stops "Cloud Build API (cloudbuild.googleapis.com) is not enabled"'
+reset_ui; STUB_SERVICES_FAIL=1 run --apply --yes --admin=boss@example.com
+check "enabled APIs cannot be listed" 'ui_stops "cannot check whether the Cloud Build API is enabled"'
+reset_ui; STUB_DENY=cloudbuild.builds.create run --apply --yes --admin=boss@example.com
+check "no right to run builds" 'ui_stops "lacks cloudbuild.builds.create"'
+check "asked with the gcloud account" 'grep -B1 "cloudresourcemanager" "$T/log.curlcfg" | grep -q "Bearer CLI-TOKEN-111"'
+reset_ui; STUB_REPO_CODE=404 run --apply --yes --admin=boss@example.com
+check "no Artifact Registry repository" 'ui_stops "Artifact Registry repository event-validator-ui-repo cannot be read"'
+reset_ui; STUB_IMAGE_CODE=403 run --apply --yes --admin=boss@example.com
+check "cannot tell whether the image exists" 'ui_stops "cannot check whether the image"'
+
+echo "--skip-ui"
+reset_ui; STUB_DIRTY=1 STUB_UI_PLAN_FAIL=1 run --apply --yes --skip-ui
+check "backend only" '[ $RC -eq 0 ] && [ "$(called "terraform_backend apply")" -eq 1 ] && no_ui_change'
+check "no UI calls" '[ "$(called "terraform_ui|^gcloud builds|^gcloud services list")" -eq 0 ] && ! grep -q -E "artifactregistry|run.googleapis|run.services.update" "$T/log.curlcfg"'
+check "says the UI was not upgraded and how to do it later" 'echo "$OUT" | grep -q "The UI was not upgraded (--skip-ui).*upgrade it later with ./upgrade.sh --apply (without --skip-ui)"'
+reset_ui; run --skip-ui
+check "dry run says it too" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "UI:  *not updated (--skip-ui)" && no_change'
+reset; run --apply --yes
+check "no UI and no flag: silent" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "skip-ui"'
+
+echo "--enable-access-control"
+reset_ui; printf 'use_classic_load_balancer = true\n' >> "$T/root/terraform_ui/terraform.tfvars"; STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --enable-access-control --admin=boss@example.com
+check "with the Classic Load Balancer: refused before any change" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "not been tested with the Classic Load Balancer" && echo "$OUT" | grep -q "Nothing was changed" && ! grep -q "^terraform .* apply" "$T/log"'
+reset_ui; STUB_ACCESS="$GOOD_ACCESS" run --enable-access-control --admin=boss@example.com
+check "dry run shows the change" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "access control:  *off -> enforced" && no_change && no_ui_change'
+check "the plan has it" 'grep "terraform_ui plan" "$T/log" | grep -q -- "-var access_control=enforced"'
+reset_ui; printf 'access_control = "off"\nbreak_glass_admins = [\n  "boss@example.com",\n]\n' >> "$T/root/terraform_ui/terraform.tfvars"
+STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --enable-access-control
+check "off becomes enforced, replaced in place" '[ $RC -eq 0 ] && uitfvars | grep -q "^access_control = \"enforced\"" && [ "$(uitfvars | grep -c access_control)" -eq 1 ] && [ "$(ui_applies)" -eq 1 ]'
+reset_ui; run --apply --yes --enable-access-control --admin=boss@example.com
+check "new access.json and settings from --admin" '[ $RC -eq 0 ] && [ -e "$T/log.put" ] && uitfvars | grep -q "^access_control = \"enforced\"" && uitfvars | grep -q "^break_glass_admins = \[\"boss@example.com\"\]"'
+reset_ui; STUB_PUT_FAIL=1 run --apply --yes --enable-access-control --admin=boss@example.com
+check "access.json cannot be written: not enforced" '[ $RC -eq 1 ] && [ "$(ui_applies)" -eq 0 ] && ! uitfvars | grep -q enforced && echo "$OUT" | grep -q "access control was not turned on"'
+reset_ui; STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --enable-access-control
+check "no break-glass admin and no --admin: stops" 'ui_stops "break_glass_admins is not set"'
+reset_ui; printf 'break_glass_admins = []\n' >> "$T/root/terraform_ui/terraform.tfvars"
+STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --enable-access-control --admin=boss@example.com
+check "empty break-glass list: stops" 'ui_stops "break_glass_admins in terraform_ui/terraform.tfvars is empty"'
+reset_ui; STUB_ACCESS='{"version":1,"admins":[],"workspaces":{}}' run --apply --yes --enable-access-control --admin=boss@example.com
+check "access.json without an admin: stops" 'ui_stops "access.json is not usable"'
+reset_ui; run --enable-access-control
+check "no access.json and no --admin: stops, dry run too" 'ui_stops "there is no access.json"'
+reset; run --apply --yes --enable-access-control
+check "no UI: stops" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "needs a UI.*Nothing was changed" && no_change'
+reset_ui; run --apply --yes --enable-access-control --skip-ui
+check "with --skip-ui: refused before anything is called" '[ $RC -eq 2 ] && echo "$OUT" | grep -q "cannot be used with --skip-ui" && [ ! -s "$T/log" ]'
 
 echo "bad input"
 reset; run --nonsense
