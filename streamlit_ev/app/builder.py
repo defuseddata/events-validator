@@ -23,9 +23,20 @@ from helpers.storage import (
 )
 from helpers.event_names import event_name_problem, unwritable_schema_file
 from helpers.draft import mark_builder_clean
+from helpers.workspace import builder_widget_key
+
+
+def _boolean_choice(value) -> str:
+    """A boolean value as the Builder's choice: "true", "false" or "any" (no value check)."""
+    text = "" if value is None else str(value).strip().lower()
+    return "any" if text in ("", "any") else text
+
 
 def values_match(v1, v2, p_type):
-    """Numeric-aware equality: '1' and '1.0' match for number fields."""
+    """Numeric-aware equality: '1' and '1.0' match for number fields. For booleans, True and "true"
+    match, and so do "Any" and no value (the repo stores none, the Builder shows "Any")."""
+    if p_type == "boolean":
+        return _boolean_choice(v1) == _boolean_choice(v2)
     if p_type == "number":
         try:
             return float(v1) == float(v2)
@@ -742,13 +753,15 @@ def render_builder():
     if not st.session_state.get("event_name"):
         # Leading/trailing spaces are dropped: "purchase " would otherwise be saved as "purchase .json".
         # The callback also trims what the input shows, not only the stored value.
+        name_key = builder_widget_key("event_name_input")
+
         def _trim_event_name_input():
-            st.session_state.event_name_input = st.session_state.get("event_name_input", "").strip()
+            st.session_state[name_key] = st.session_state.get(name_key, "").strip()
 
         st.session_state.event_name = st.text_input(
             "Enter event_name",
             placeholder="purchase",
-            key="event_name_input",
+            key=name_key,
             on_change=_trim_event_name_input,
         ).strip()
     else:
@@ -815,7 +828,7 @@ def render_builder():
         value=st.session_state.get("schema_version", 0),
         step=1,
         min_value=0,
-        key="schema_version_input",
+        key=builder_widget_key("schema_version_input"),
     )
 
     # Always set core fields. The description of a loaded schema is kept: rewriting the fields

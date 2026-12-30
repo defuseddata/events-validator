@@ -77,7 +77,18 @@ _BUILDER_STATE_KEYS = (
     "upload_error",
 )
 _RESET_TO_NONE_KEYS = ("upload_status",)
-_BUILDER_STATE_PREFIXES = ("adv_expanded_", "array_expanded_", "arr_nested_reset_epoch_")
+_BUILDER_STATE_PREFIXES = ("adv_expanded_", "array_expanded_", "arr_nested_reset_epoch_",
+                           "event_name_input_", "schema_version_input_")
+# Renewed by every reset: a widget keeps its id, and the browser its value, while only its session
+# key is deleted, so the old event name or version came back with the next click (into another
+# workspace's draft). A new key is a new widget.
+_BUILDER_WIDGET_EPOCH = "builder_widget_epoch"
+
+
+def builder_widget_key(name: str) -> str:
+    """The key of the Builder's event name or version input (`name`) in the current draft."""
+    epoch = st.session_state.get(_BUILDER_WIDGET_EPOCH, 0)
+    return f"{name}_{epoch}" if epoch else name
 
 
 def clear_builder_state() -> None:
@@ -88,6 +99,7 @@ def clear_builder_state() -> None:
     for key in _RESET_TO_NONE_KEYS:
         if key in st.session_state:
             st.session_state[key] = None
+    st.session_state[_BUILDER_WIDGET_EPOCH] = st.session_state.get(_BUILDER_WIDGET_EPOCH, 0) + 1
 
 
 def set_current_workspace(workspace: str) -> None:
