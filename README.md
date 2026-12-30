@@ -11,9 +11,9 @@ graph TD
     Source((Event Source))
 
     %% UI Path
-    LB[HTTPS Load Balancer]
     IAP{Identity-Aware Proxy}
     WebUI[Streamlit UI<br/>Cloud Run]
+    Repo[(GitHub schema repository<br/>optional, GitOps)]
 
     %% API Path
     APIGW[API Gateway]
@@ -24,10 +24,12 @@ graph TD
     BQ[(BigQuery Logs)]
 
     %% UI Flow
-    User -->|HTTPS| LB
-    LB --> IAP
+    User -->|HTTPS| IAP
     IAP -->|Authorized| WebUI
-    WebUI <-->|Read / Write| GCS
+    WebUI <-->|Read / Write, GitOps| Repo
+    Repo -->|Sync on main| GCS
+    WebUI <-->|Read, and write without GitOps| GCS
+    WebUI -->|Read logs| BQ
 
     %% API Flow
     Source -->|REST + API Key| APIGW
@@ -36,12 +38,15 @@ graph TD
     CF -->|Write Logs| BQ
 ```
 
+IAP runs directly on Cloud Run by default. A Classic Load Balancer in front of it is an option (`use_classic_load_balancer`).
+
 ## 📁 Project Structure
 
 - **`validator_src/`**: Node.js source code for the Cloud Function.
 - **`terraform_backend/`**: Infrastructure as Code (Terraform) for backend services - Cloud Function, BigQuery, GCS buckets, API Gateway.
-- **`terraform_ui/`**: Infrastructure as Code (Terraform) for UI services - Streamlit Cloud Run, Load Balancer, IAP authentication.
+- **`terraform_ui/`**: Infrastructure as Code (Terraform) for UI services - Streamlit Cloud Run, IAP authentication, optional Load Balancer.
 - **`streamlit_ev/`**: (Optional) UI for schema management and parameter building.
+- **`install.sh`** (new installations), **`upgrade.sh`** (existing ones), **`update-workflows.sh`** (schema repository workflows and README).
 
 ## 🚀 Key Features
 
@@ -51,7 +56,7 @@ graph TD
 *   **API Gateway Secured**: Protected by API Keys with automated managed service activation.
 *   **Fully Automated**: One-click deployment with built-in propagation delays for stability.
 *   **GA4 Ready**: Pre-loaded with 35 recommended GA4 event schemas and a master parameter repository.
-*   **Workspaces**: Separate schema sets (for example one per website or app) in one installation, each with its own endpoint. See [Workspaces](#-workspaces).
+*   **Workspaces**: Separate schema sets (one per website or app) in one installation, each with its own endpoint. See [Workspaces](#-workspaces).
 *   **Access Lists (UI)**: Optionally limit what each person can see and change in the web app. See [Access Control](#-access-control).
 
 ## 🏷️ Sample GTM Setup
@@ -59,7 +64,7 @@ graph TD
 To validate data from Server-Side Google Tag Manager (sGTM), send the entire Event Data object to the validator function, eg. using the **"JSON HTTP Request"** tag (e.g., the popular template by stape.io) following the following steps:
 
 1.  **Tag Type**: Use the **JSON HTTP Request** tag.
-2.  **Destination URL**: Set to your `https://<API_GATEWAY_URL>/eventsValidator?key=<API_KEY>`.
+2.  **Destination URL**: Set to your `https://<API_GATEWAY_URL>/eventsValidator?key=<API_KEY>`. For another [workspace](#-workspaces), use `/eventsValidator/<id>`.
 3.  **Body**: Select the "Include in the body all Event Data" option.
 4.  **Triggering**: It is **highly recommended** to sample incoming data based on volume to manage costs.
     *   *Option*: Use a specific Trigger in GTM to select only certain event types (e.g., `purchase`, `sign_up`) or validation-prone events.
@@ -131,7 +136,7 @@ The core validation engine (`validator_src`) supports additional advanced featur
 
 ### 🔧 Advanced Schema Configuration (Manual Edit)
 
-To utilize features not yet available in the UI (like nested Objects or exact length checks), you can manually edit the JSON schema file in your Google Cloud Storage bucket.
+To use features that are not yet in the UI (nested objects, exact length), edit the JSON schema file by hand. With GitOps, edit it in the schema repository and merge to `main`: a direct edit in the bucket is replaced by the next sync. Without GitOps, edit the file in the bucket.
 
 #### 1. Nested Object Validation
 Use this structure to validate a generic object (e.g. `user_info`) containing specific fields.
@@ -194,6 +199,8 @@ Configure these flags in `terraform_backend/terraform.tfvars` to balance visibil
 | `LOG_PAYLOAD_WHEN_VALID_FLAG` | Attaches the full JSON payload for successful events. |
 | `LOG_ACTUAL_VALUES_FLAG` | Default `true`. With `false`, `value`, `value_contains` and `regex` errors log `[hidden]` in `actual` instead of the received value (type and length errors are unaffected). Does not affect the payload flags above: to keep received values out of BigQuery entirely, also set both payload flags to `false`. Not retroactive (existing rows keep their values). |
 
+**Retention.** BigQuery rows are kept with no expiry. Each row has a `workspace` column. Deleting a workspace does not delete its rows (a known open point).
+
 ---
 
 ## 🛠 Prerequisites
@@ -248,15 +255,20 @@ This project implements a secure **GitOps** workflow using **Workload Identity F
 1.  **Terraform Automation**:
     *   Creates a `Workload Identity Pool` & `Provider` for GitHub in GCP.
     *   Creates a dedicated Service Account for the CI/CD pipeline (`github-actions-uploader`).
-    *   Populates your GitHub Repository with initial schemas and configure secrets automatically:
+    *   Adds the sync workflow and a README to your schema repository, and sets its secrets:
         *   `GCP_WORKLOAD_IDENTITY_PROVIDER`
         *   `GCP_SERVICE_ACCOUNT`
         *   `GCS_BUCKET_NAME`
+    *   Does not load schemas. The wizard loads the sample schemas once, with `./seed-samples.sh`.
 
-2.  **Workflow**:
-    *   Any push to `main` in your schema repository triggers a GitHub Action.
-    *   Authentication is handled via OIDC tokens (No long-lived JSON keys stored in secrets!).
-    *   Changed JSON schemas are validated and instantly synced to the GCS bucket.
+2.  **Workflow** (`sync-to-gcs.yml`):
+    *   A push to `main` that changes `schemas/` uploads the changed JSON files to the bucket, and removes deleted ones.
+    *   Authentication uses OIDC tokens (no long-lived JSON keys in secrets).
+    *   **Validate Schemas** checks JSON syntax, workspace folder names and `workspaces.json`.
+    *   **Check access lists** checks `access.json`. It fails on a pull request and only warns on `main`, so a broken list never holds up the schema sync.
+    *   To bring an existing repository up to date, run `./update-workflows.sh` (`--apply` opens a pull request). It covers the workflow and the repository's `README.md`; a README whose first line is no longer the shipped title is left alone.
+
+With `enable_branch_protection = true`, Terraform protects `main`: pull request required, **Validate Schemas** and **Check access lists** required, zero approvals. `upgrade.sh` does not change the protection of an existing installation: see [UPGRADING.md](UPGRADING.md#require-the-access-list-check). A full `terraform apply` in `terraform_backend` resets settings you changed by hand on this rule (see [CODEOWNERS](#protecting-the-schema-repository-codeowners)).
 
 ---
 
@@ -298,7 +310,10 @@ Execute the installer from the root directory:
 3. Optionally (GitOps, you are asked `Enable GitOps? [Y/n]`) provision or connect a GitHub repository for schemas. If you decline, GitHub is skipped and schemas live in Cloud Storage only.
 4. Auto-generate all required `.tfvars` securely without pushing them to Git.
 5. Deploy the backend and retrieve Gateway URLs.
-6. Optionally (you are asked whether to deploy the UI) gather OAuth credentials and deploy the UI via Cloud Build + Cloud Run. The wizard asks for OAuth credentials, which you create beforehand in the Cloud console (see *Manual Prerequisites* below).
+6. Ask for the **first admin** of the UI and whether to turn [access control](#-access-control) on (`[Y/n]`, on by default for new installations). It creates `access.json` with that admin.
+7. Optionally (you are asked whether to deploy the UI) ask for an OAuth client and the `authorized_users`, build the UI image with Cloud Build and deploy it to Cloud Run. The wizard asks for the client in both IAP modes; see [Sign-in (IAP)](#1-sign-in-iap) for which mode uses it.
+
+The wizard is for new installations only. To update an existing one, see [Upgrading](#-upgrading).
 
 ---
 
@@ -367,13 +382,22 @@ cp terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars with:
 # 1. Project details (project_id, region)
 # 2. schemas_bucket (from backend outputs)
-# 3. IAP credentials (iap_client_id, iap_client_secret)
-# 4. GitHub Integration (Optional: github_token, schema_repo_owner, etc.) for UI capabilities
+# 3. authorized_users, iap_client_id, iap_client_secret (see "Sign-in (IAP)")
+# 4. streamlit_image_tag (see "Build and Deploy")
+# 5. GitHub Integration (Optional: github_token, schema_repo_owner, etc.)
+# 6. Validator endpoint (Optional: validator_gateway_host, validator_api_key, validator_api_key_uid)
+# 7. Access control (Optional: access_control, break_glass_admins)
 # IMPORTANT: Update all placeholder values
-
-   terraform init
-   terraform apply
    ```
+
+Then build the image and apply, as in [Build and Deploy](#2-build-and-deploy).
+
+With access control on, create the access list once, from the repository root. It never replaces an existing file:
+
+```bash
+./ui-setup.sh access-create repo <owner>/<repository> admin@example.com   # GitOps
+./ui-setup.sh access-create bucket <schemas-bucket> admin@example.com     # without GitOps
+```
 
 ---
 
@@ -406,9 +430,11 @@ cp terraform.tfvars.example terraform.tfvars
     | :--- | :--- | :--- |
     | `200` | `event valid` | The event matches its schema. |
     | `400` | `validation_failed` | At least one field failed. The response has `errorsLogged` (number of failed fields), and each failure is logged to BigQuery. |
-    | `400` | `invalid_request` / `config_error` | No body, no event data at the configured path, missing event name, or incomplete function configuration. |
+    | `400` | `invalid_request` / `config_error` | No body, no event data at the configured path, missing or invalid event name, unknown path, or incomplete function configuration. |
     | `404` | `schema_not_found` | No schema file exists for that event name. **Nothing is logged to BigQuery** for such events. |
     | `500` | `error` | Internal error while loading the schema or validating. |
+
+Add `&dry_run=true` to the URL to validate against the real schema without writing anything to BigQuery.
 
 ---
 
@@ -425,8 +451,9 @@ If you deployed using the steps above:
   1.  Created a dedicated `streamlit-worker` Service Account.
   2.  Granted it `Storage Object Admin` permissions on the schema bucket.
   3.  Granted it `BigQuery Data Viewer` and `Job User` permissions for reading logs.
-  4.  Generated `streamlit_ev/.env` with your project, bucket, and BigQuery details. When GitOps is enabled it also contains the GitHub settings (`GITHUB_TOKEN`, `SCHEMA_REPO_OWNER`, `SCHEMA_REPO_NAME`, ...), so the local app runs in GitHub mode like the Cloud Run one. Terraform rewrites this file on every `apply`; change these values in `terraform_ui/terraform.tfvars`, not in `.env`.
+  4.  Generated `streamlit_ev/.env` with your project, bucket, and BigQuery details. When configured, it also contains the validator API key. When GitOps is enabled it also contains the GitHub settings (`GITHUB_TOKEN`, `SCHEMA_REPO_OWNER`, `SCHEMA_REPO_NAME`, ...), so the local app runs in GitHub mode like the Cloud Run one. Terraform rewrites this file on every `apply`; change these values in `terraform_ui/terraform.tfvars`, not in `.env`.
   5.  When GitOps is enabled, stored the GitHub token in **Secret Manager** (secret `event-validator-github-token`) and granted `Secret Manager Secret Accessor` on that one secret to the `streamlit-worker` Service Account. The Cloud Run service holds only a reference to the secret, so the token is not visible in the service configuration (console, `gcloud run services describe`). The app still reads it from the `GITHUB_TOKEN` environment variable. The token is still kept in plain text in `terraform.tfvars` and in the local Terraform state, so keep both private.
+  6.  When `validator_api_key` is set, stored it in Secret Manager too (secret `event-validator-ui-api-key`). The app uses it to check the endpoint.
 
 ### Rotating the GitHub token
 1.  Create a new token (same scopes as before) at https://github.com/settings/tokens/new?scopes=repo,workflow. Choose the **Expiration** you want in the form (GitHub proposes 30 days) and put the token in `github_token` in `terraform_ui/terraform.tfvars` (and in `terraform_backend/terraform.tfvars`).
@@ -447,35 +474,82 @@ If you deployed using the steps above:
 
 ### Production Deployment (Cloud Run + IAP)
 
-#### 1. Manual Prerequisites
-Before deploying to the cloud, you **must** configure the following using Google Cloud Console:
-1.  **[OAuth Consent Screen](https://console.cloud.google.com/apis/credentials/consent)**: Set to "Internal" and add `iap.googleapis.com` scope.
-2.  **[OAuth Client ID](https://console.cloud.google.com/apis/credentials)**: Create a "Web application" ID.
-3.  **Update Config**: Add `iap_client_id`, `iap_client_secret`, and the list of `authorized_users` to your **`terraform_ui/terraform.tfvars`** file.
+#### 1. Sign-in (IAP)
 
-> [!WARNING]
-> **Important for Direct IAP (Cloud Run Preview)**:
-> This project uses the new Identity-Aware Proxy integration directly on Cloud Run (Preview feature).
-> If you encounter `Error 400: redirect_uri_mismatch` after logging in, you **MUST** add the following to your OAuth Client ID's **Authorized redirect URIs**:
-> `https://<YOUR-CLOUD-RUN-URL>/_gcp_iap/authenticate`
->
-> *(If you switched back to `use_classic_load_balancer = true`, use: `https://iap.googleapis.com/v1/oauth/clientIds/<YOUR_CLIENT_ID>:handleRedirect`)*
+Identity-Aware Proxy (IAP) decides who can open the app. List the people in `authorized_users` in `terraform_ui/terraform.tfvars`, then run `terraform apply` in `terraform_ui`:
 
-> [!TIP]
-> **User Identity Format**: In the `authorized_users` list (within `terraform.tfvars`), ensure you use the proper prefix:
-> - Individual: `user:name@example.com`
-> - Group: `group:marketing@example.com`
+| Entry | Example |
+| :--- | :--- |
+| One person | `user:name@example.com` |
+| A group | `group:marketing@example.com` |
+| A whole domain | `domain:example.com` |
+
+In direct mode this list applies to all IAP web apps in the **project**. Terraform owns the project-level `IAP-secured Web App User` role: members added to it by hand are removed at the next apply.
+
+| | Direct IAP (default) | Classic Load Balancer |
+| :--- | :--- | :--- |
+| Setting | `use_classic_load_balancer = false` | `true` |
+| OAuth client | Google-managed | Your own |
+| `iap_client_id`, `iap_client_secret` | Not used | Used |
+| Who can sign in | Only accounts of the project's Google Workspace organization | Depends on your consent screen audience |
+
+Terraform requires `iap_client_id` and `iap_client_secret` to be set in both modes, even where they are not used.
+
+For the load balancer mode, create these in the Cloud console first:
+
+1.  The **[OAuth consent screen](https://console.cloud.google.com/auth/branding)** (Google Auth Platform).
+2.  A **[Web application OAuth client](https://console.cloud.google.com/auth/clients)** with the redirect URI `https://iap.googleapis.com/v1/oauth/clientIds/CLIENT_ID:handleRedirect`.
+
+> **To be confirmed.** The launch stage of direct IAP on Cloud Run, and whether the Google-managed client needs a consent screen, are not confirmed here. A fresh-install test will confirm both.
+
+##### Accounts outside your organization (direct mode, manual)
+
+Neither the installer nor Terraform sets this up. The steps follow Google's documentation and **have not been tested with this project**.
+
+1.  In Google Auth Platform, set **Audience** to **External** and publish the app. This affects every OAuth client that uses this project's consent screen.
+2.  Create a **Web application** client. Add the redirect URI `https://iap.googleapis.com/v1/oauth/clientIds/CLIENT_ID:handleRedirect`.
+3.  Attach the client to IAP. Save this as `iap_settings.yaml`, outside the repository:
+    ```yaml
+    access_settings:
+      oauth_settings:
+        client_id: CLIENT_ID
+        client_secret: CLIENT_SECRET
+    ```
+    ```bash
+    gcloud iap settings set iap_settings.yaml --project=PROJECT_ID
+    ```
+    This applies to every IAP resource in the project. To limit it to the app, add `--resource-type=cloud-run --region=REGION --service=event-validator-ui`. Delete the file afterwards.
+    You can use a `google_iap_settings` resource in Terraform instead; the client secret then ends up in Terraform state.
+4.  Add the outside accounts to `authorized_users` and apply. With access control on, list them by exact address on the Workspaces page: a personal Google account never matches a `*@domain` entry.
+
+**To go back:** remove `oauth_settings` from the IAP settings at the level where you set it (or the `google_iap_settings` resource), set the audience back to **Internal** if it was, and check with `gcloud iap settings get` that no `clientId` is listed. The exact way to clear the setting is not tested.
+
+If your organization restricts which domains can be granted access (domain restricted sharing), adding an outside account fails until the policy allows it.
 
 #### 2. Build and Deploy
-1.  **Build Image**:
+
+The UI image is tagged with the commit it is built from: `ui-multi-tenant-<short commit>`. `install.sh` and `upgrade.sh` build it for you. **To update a running UI, use [`./upgrade.sh`](#-upgrading).** (From a checkout with uncommitted changes, `install.sh` tags the image `ui-local-<time>`.)
+
+By hand, for a new manual deployment, from the repository root:
+
+1.  Get the tag and set it as `streamlit_image_tag` in `terraform_ui/terraform.tfvars`. Do not leave `latest`.
     ```bash
-    # Ensure you match the region defined in terraform.tfvars (e.g., europe-west1)
-    gcloud builds submit --region=europe-west1 --tag europe-west1-docker.pkg.dev/[PROJECT_ID]/event-validator-ui-repo/event-validator-ui:latest ./streamlit_ev
+    echo "ui-multi-tenant-$(git rev-parse --short HEAD)"
     ```
-2.  **Terraform Apply**:
+2.  Create the image repository first:
     ```bash
-    cd terraform_ui
-    terraform apply
+    terraform -chdir=terraform_ui init
+    terraform -chdir=terraform_ui apply \
+      -target=google_artifact_registry_repository.streamlit_repo \
+      -target=google_project_iam_member.cloudbuild_artifact_writer
+    ```
+3.  Build the image, with the region from your tfvars:
+    ```bash
+    gcloud builds submit --region=europe-west1 --tag europe-west1-docker.pkg.dev/PROJECT_ID/event-validator-ui-repo/event-validator-ui:TAG ./streamlit_ev
+    ```
+4.  Apply everything:
+    ```bash
+    terraform -chdir=terraform_ui apply
     ```
 
 ### Features
@@ -487,51 +561,111 @@ Before deploying to the cloud, you **must** configure the following using Google
 - **Explorer**: Direct visibility and health-check analysis for your GCS schema bucket.
 - **Auto-Sync**: Propagate changes from the Repo to all GCS schemas with one click.
 - **Health Checks**: Automatically detect when GCS schemas are out of sync with your repository.
-- **Direct IAP Integration**: Secure access using Google's native Cloud Run authentication (Preview).
+- **Workspaces page**: Create, rename and delete workspaces, and manage who can open them.
+- **IAP sign-in**: Only the people you list can open the app.
 
 ---
 
 ## 🗂 Workspaces
 
-A workspace is a separate set of schemas and its own parameter repository within one installation, for example one per website or app. The `default` workspace always exists and works as before.
+A workspace is a separate set of schemas with its own parameter repository (`repo.json`), one per website or app. All workspaces are in one installation and use the same API key.
 
-| Workspace | Repository (GitHub mode) | Bucket | Endpoint |
+The `default` workspace always exists. It is permanent: it cannot be renamed or deleted, and it works as installations did before workspaces.
+
+| Workspace | Endpoint | Repository (GitOps) | Bucket |
 | :--- | :--- | :--- | :--- |
-| `default` | `schemas/*.json` | bucket root | `/eventsValidator` |
-| `<ws>` | `schemas/<ws>/*.json` | `<ws>/` | `/eventsValidator/<ws>` |
+| `default` | `/eventsValidator` | `schemas/*.json` | bucket root |
+| `demo-a` | `/eventsValidator/demo-a` | `schemas/demo-a/*.json` | `demo-a/` |
 
-All endpoints use the same API key. You create, rename and delete workspaces on the **Admin** page of the UI.
+**Id rules:** lowercase letters, digits, `-` and `_`, starting with a letter or digit, at most 63 characters. `default`, `workspace` and `access` are reserved. The id is part of the endpoint and cannot change.
 
-*   **Id**: lowercase letters, digits, `-` and `_`, starting with a letter or digit, at most 63 characters (`[a-z0-9][a-z0-9_-]{0,62}`). `default`, `workspace` and `access` are reserved. The id is part of the endpoint and never changes.
-*   **GitHub mode**: the list of workspaces, with their display names, is in `workspaces.json` in the repository root. Create, rename and delete are pull requests; they take effect when merged. One request can wait at a time. A folder added by hand appears in the UI only once it is listed in `workspaces.json`.
-*   **Without GitHub (GCS mode)**: the workspaces are the folders in the bucket, so there are no display names and no rename. Changes and saves are **live immediately**. There is no history and no undo (including a deleted workspace), unless you turn on object versioning on the bucket yourself.
+### Managing workspaces in the app
 
-### Branch names (GitHub mode)
+Admins create and delete workspaces on the **Workspaces** page. A new workspace starts empty or with a one-time copy of `default`. Events sent to a workspace without schemas are rejected.
 
-Working branches start with the workspace id: `<ws>/<name>`, for example `demo-a/new-checkout-event`. With access control enforced, members can create branches and save only under the prefix of their workspace, and see only those branches and the default branch. Admins can use any branch; a branch without a workspace prefix is for admins only. With access control off, the prefix is only suggested. Branches starting with `workspace/` and `access/` hold admin requests and cannot be saved to. The prefix does not protect members of the same workspace from each other.
+| | GitOps (GitHub mode) | Without GitHub (GCS mode) |
+| :--- | :--- | :--- |
+| How a change applies | The app opens a pull request; it applies when merged | Immediately |
+| Display name and rename | Yes | No: the name is the folder |
+| Waiting requests | One at a time (workspaces and access together) | None |
+| Undo | Repository history | None in the app; see [bucket versioning](#-schema-bucket-versioning) |
+
+In GitHub mode, `workspaces.json` in the repository root holds the list and the display names. Only the UI reads it: the sync and the validator use the folders.
+
+### Without the UI
+
+A workspace is just a folder. Add `schemas/<id>/` with your JSON files to the repository and merge to `main`, or, without GitHub, copy the files to `gs://BUCKET/<id>/`. Its endpoint is `/eventsValidator/<id>`. You do not need `workspaces.json`. If you also use the UI in GitHub mode, the folder appears there only once it is listed:
+
+```json
+{ "workspaces": [ { "id": "demo-a", "name": "Demo A" } ] }
+```
+
+---
+
+## 🌿 Branches (GitOps)
+
+The UI saves to the branch selected in the app. A change reaches the validator only after it is on `main`.
+
+*   **Saving straight to `main` is blocked**, unless you set `allow_save_to_default_branch = true` in `terraform_ui/terraform.tfvars` (the wizard asks).
+*   **Workspace prefix.** Working branches start with the workspace id, for example `demo-a/new-checkout-event`. With access control enforced, members can create and save only `<workspace>/...` branches of their workspaces. They see those and `main`, and cannot save to `main`. Admins can use any branch. With access control off, the prefix is only a suggestion.
+*   **Pull requests for schema changes are opened by hand in GitHub.** The app has no button for this, on purpose.
+*   **Request branches.** `workspace/...` and `access/...` hold admin requests (the app opens their pull requests itself). They are hidden in the branch list and nothing can be saved to them.
+*   **Who changed what.** Commits made by the UI carry a `Changed-by: <email>` line. The Git author is still the owner of the UI's token.
+
+The prefix does not protect members of the same workspace from each other.
 
 ---
 
 ## 🔐 Access Control
 
-Identity-Aware Proxy (IAP) stays the gate: it decides who can sign in to the web app at all (`authorized_users` in `terraform_ui/terraform.tfvars`). Access lists add a second level inside the app: who can open which workspace.
+Access has two layers. **Adding a person takes both steps.**
 
-**Roles**
-*   **Admin**: everything in every workspace, including the access lists and creating and deleting workspaces.
-*   **Member**: views, edits and saves the schemas of the workspaces they are listed in.
+| Layer | Decides | Where | Takes effect |
+| :--- | :--- | :--- | :--- |
+| 1. IAP | Who can open the app | `authorized_users` in `terraform_ui/terraform.tfvars` ([Sign-in](#1-sign-in-iap)) | After `terraform apply` |
+| 2. `access.json` | Who sees which workspace, and who is an admin | **Workspaces** page | GitHub mode: when the pull request is merged. GCS mode: immediately |
 
-**Setting** (`terraform_ui/terraform.tfvars`, then `terraform apply`)
+The app rereads the list every 60 seconds, so a change can take up to a minute to show.
 
-| Variable | Meaning |
+### Turning it on or off
+
+| Variable (`terraform_ui`) | Meaning |
 | :--- | :--- |
-| `access_control` | `"off"` (default): everyone who can sign in can open and change everything. `"enforced"`: the access lists apply. |
-| `break_glass_admins` | Addresses that are always admins, also when the list is missing or broken. They cannot be changed in the UI. Required with `enforced`, and each must also be in `authorized_users`. |
+| `access_control` | `"off"`: everyone who passes IAP can open and change everything. `"enforced"`: the access list applies. |
+| `break_glass_admins` | Addresses that are always admins, even when the list is missing or broken. They cannot be changed in the UI. At least one is required with `enforced`, and each must also pass IAP. |
 
-With `enforced`, the app identifies people by the signed IAP token. If the list cannot be read, the app uses the last copy for at most 5 minutes and then lets only break-glass admins in. Before you turn it on, check that you can sign in and that the app recognises you (IAP audience); if it does not, set `access_control = "off"` and apply again.
+*   **New installations:** `install.sh` asks, and the default is on.
+*   **Upgrades** never change the setting, unless you pass `--enable-access-control`. A missing setting becomes `"off"`.
+*   **Manual deployments:** the Terraform default is `"off"`.
+*   **Classic Load Balancer:** access control is **not tested** there, and `--enable-access-control` refuses.
 
-**The list: `access.json`**
+With `enforced`, the app identifies people by the signed IAP token. Before you turn it on, check that the app recognises you: see [UPGRADING.md](UPGRADING.md#turning-on-access-control). If the IAP audience is wrong, nobody gets in, break-glass admins included. To recover, set `access_control = "off"` and apply.
 
-In GitHub mode it is in the repository root (read from the default branch; the UI changes it through a pull request). In GCS mode it is `_access/access.json` in the bucket (changes apply immediately; previous versions are kept in `_access/history/`). The installer creates it once, with the first admin, and never overwrites it.
+**It fails closed.** A missing or invalid list lets in only break-glass admins. If the list cannot be read, the app uses the last good copy for at most 5 minutes.
+
+### Roles
+
+| Role | Can |
+| :--- | :--- |
+| **Admin** | Open and change every workspace; create, rename and delete workspaces; change members and admins. |
+| **Member** | Open, edit and save schemas in the workspaces they are listed in. |
+
+Admins are the addresses in `admins` in `access.json`, plus `break_glass_admins`.
+
+*   You cannot remove yourself from the admins.
+*   The last admin on the list cannot be removed.
+*   An admin is one person, never a whole domain.
+
+**Handing over the admin role:**
+
+1.  Make sure your successor passes IAP (`authorized_users`).
+2.  Add them as an admin on the Workspaces page (GitHub mode: merge the pull request).
+3.  The operator replaces your address with theirs in `break_glass_admins`, and applies.
+4.  Your successor removes you from the admins. Remove your IAP access too if you are leaving.
+
+### The list: `access.json`
+
+In GitHub mode it is in the repository root, read from `main`. In GCS mode it is `_access/access.json` in the bucket, and previous versions are kept in `_access/history/`. The installer creates it once, with the first admin, and never overwrites it.
 
 ```json
 {
@@ -544,17 +678,23 @@ In GitHub mode it is in the repository root (read from the default branch; the U
 }
 ```
 
-*   `admins` needs at least one complete address. A workspace without an entry, or with no members, is for admins only.
-*   `members` takes complete addresses or `*@domain` (that exact domain, no subdomains). A `*@domain` entry matches only accounts managed by Google Workspace or Cloud Identity for that domain (the `hd` claim of the sign-in); list other people one by one. Public domains (`gmail.com`, `googlemail.com`) and groups are refused.
-*   Addresses are ASCII. Unknown or repeated keys and any invalid entry make the whole file invalid. In GitHub mode the "Validate Schemas" check verifies it on pull requests.
+A workspace with no members is for admins only.
 
-**What access lists protect.** Access lists control what people can see and change **inside the Events Validator web app**. They do not protect data reached any other way: BigQuery, Looker Studio reports, the Google Cloud console, the storage bucket, the GitHub schema repository, or the validation endpoint (anyone with the API key can send events to any workspace). The app's own service account can read and write every workspace. If two clients must be strictly isolated, use separate installations.
+| Entry | Matches |
+| :--- | :--- |
+| `anna@example.com` | Exactly that address |
+| `*@agency.example.com` | Accounts of that exact domain (no subdomains) that Google Workspace or Cloud Identity manages for it |
 
-**Adding a person takes two steps.** The operator gives them sign-in access (IAP, in Terraform). An admin then adds them to a workspace on the Workspaces page.
+*   **Why `*@domain` needs a managed account:** anyone can create a consumer Google account with an address of any domain they can receive mail at. So a domain entry also requires the sign-in's `hd` (hosted domain) to equal the domain. Exact addresses need no `hd`.
+*   `*@gmail.com` and `*@googlemail.com` are refused. So are groups.
+*   Addresses must be ASCII. Write an internationalised domain in punycode (`xn--…`); this has not been tested with a real sign-in.
+*   Unknown or repeated keys, or one invalid entry, make the whole file invalid. The **Check access lists** workflow job checks this on pull requests.
 
-**Personal data.** In GitHub mode the lists, with email addresses, are stored in the schema repository and its history.
+### What access lists protect
 
-**Who changed what.** Commits made by the UI carry a `Changed-by: <email>` line (the Git author remains the owner of the UI's token). In GCS mode, saved objects get `changed-by` / `changed-at` metadata and each change is written to Cloud Logging. When the person cannot be identified with access control off, the value is `unknown (access control off)`.
+They control what people see and change **inside the Events Validator web app**. They do not protect data reached any other way: BigQuery, Looker Studio reports, the Google Cloud console, the bucket, the schema repository, or the validation endpoint (anyone with the API key can send events to any workspace). The app's service account can read and write every workspace. If two clients must be strictly isolated, use separate installations.
+
+**Personal data.** In GitHub mode the list, with email addresses, is stored in the schema repository and its history. In GCS mode, saved objects get `changed-by` / `changed-at` metadata and changes are written to Cloud Logging. With access control off, an unidentified person is recorded as `unknown (access control off)`.
 
 ### Protecting the schema repository (CODEOWNERS)
 
@@ -570,10 +710,36 @@ Anyone with write access to the repository can change schemas and `access.json` 
 /.github/              @example-org/validator-admins
 ```
 
-*   Turn on for `main`: **Require a pull request**, **Require review from Code Owners**, **Require status checks** ("Validate Schemas") and **Do not allow bypassing the above settings**.
+*   Turn on for `main`: **Require a pull request**, **Require review from Code Owners**, **Require status checks** ("Validate Schemas" and "Check access lists") and **Do not allow bypassing the above settings**.
+*   With `enable_branch_protection = true` Terraform manages this rule: a full `terraform apply` in `terraform_backend` (also `./install.sh --reinstall`) turns **Require review from Code Owners** and **Do not allow bypassing** off again. Turn them back on afterwards.
 *   For a **private repository this needs a paid GitHub plan** (Pro or Team; team owners require an organisation).
 *   Owners need write access; approval by any one of them is enough. Nobody can approve their own pull request, and the author of a UI pull request is the owner of the UI's token, so that account must not be the only approver.
 *   Add a line by hand after creating a workspace. CODEOWNERS (GitHub accounts) and `access.json` (email addresses) are independent.
+
+---
+
+## 🗄 Schema Bucket Versioning
+
+The schema bucket keeps old versions of overwritten and deleted files (schemas, `repo.json`, access lists) for 30 days. Change this with `schema_version_retention_days` in `terraform_backend`. The live version is never removed by this rule.
+
+To restore a file, see [UPGRADING.md](UPGRADING.md#the-schema-bucket-keeps-old-versions). In GitHub mode, fix the file in the repository too, or the next sync replaces what you restored.
+
+---
+
+## ⬆️ Upgrading
+
+Use `./upgrade.sh`, not `install.sh`. Read [UPGRADING.md](UPGRADING.md) first.
+
+| Command or flag | Effect |
+| :--- | :--- |
+| `./upgrade.sh` | Checks and shows the plans; changes nothing |
+| `--apply` | Makes the changes, after confirmation |
+| `--yes` | Does not ask for confirmation |
+| `--admin=<email>` | First admin, when `access.json` or `break_glass_admins` is missing |
+| `--skip-ui` | Upgrades the backend only |
+| `--enable-access-control` | Turns access control on |
+
+In GitHub mode the upgrade opens a pull request with the new workflow. Merge it, or workspace folders are not synced.
 
 ---
 

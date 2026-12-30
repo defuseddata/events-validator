@@ -36,6 +36,16 @@ only and do the UI later with a run without that flag. An installation without a
 
 Note that `./install.sh --reinstall` is not an upgrade: it rewrites the `terraform.tfvars` files.
 
+## Require the access list check
+
+New installations with `enable_branch_protection = true` require both **Validate Schemas** and
+**Check access lists** on `main`. `upgrade.sh` does not touch branch protection, so add the second
+one by hand: first merge the workflow pull request, then in the schema repository open Settings,
+Branches, edit the rule for `main` and add **Check access lists** under the required status checks.
+
+The same pull request updates the repository's `README.md` when its first line is still the shipped
+title. It overwrites the whole file, so check the diff for text of your own before merging.
+
 ## The schema bucket keeps old versions
 
 The upgrade turns on object versioning for the schema bucket: overwritten and deleted files

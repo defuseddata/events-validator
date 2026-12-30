@@ -1,56 +1,73 @@
 # Event Validator Schema Repository
 
-This repository contains event validation schemas for the Events Validator platform.
+Event validation schemas for Events Validator. This guide is for people who edit them.
 
-## Quick Start
-Since this repository is managed via Terraform, all CI/CD workflows and secrets are pre-configured.
-
-### Structure
+## Layout
 
 ```
 schemas/
-  ├── repo.json          # Parameter repository (master definitions)
-  ├── purchase.json      # Schema for purchase events
-  ├── add_to_cart.json   # Schema for add_to_cart events
-  └── ...                # Other event schemas
+  repo.json            # parameter repository of the default workspace
+  purchase.json        # default workspace: endpoint /eventsValidator
+  demo-a/
+    repo.json          # parameter repository of the workspace demo-a
+    purchase.json      # workspace demo-a: endpoint /eventsValidator/demo-a
+workspaces.json        # workspace list and names, used by the app only
+access.json            # who can open what in the app
 ```
 
-## How It Works
+`workspaces.json` and `access.json` appear only when they are used.
 
-1. **Schemas are the source of truth**: All event schemas live in this repository
-2. **GitHub Actions sync to GCS**: When schemas are pushed to `main`, they're automatically synced to Google Cloud Storage
-3. **UI reads from this repo**: The Events Validator UI reads schemas directly from this repository
-4. **Validator function reads from GCS**: The Cloud Function validator reads from GCS for low-latency validation
+- A workspace folder name uses lowercase letters, digits, `-` and `_`, starts with a letter or digit, and has at most 63 characters. Do not create `schemas/default/`: the default workspace is `schemas/` itself. The app also reserves `workspace` and `access`.
+- Files in deeper folders (an archive, say) are never synced or read.
+- The file name is the event name: `purchase.json` validates `purchase`. `repo` is reserved.
 
-## Branch Strategy
+## How a change goes live
 
-| Branch | Purpose | In GCS |
-|--------|---------|--------|
-| `main` | Production schemas | Bucket root, read by the validator |
-| any other branch | Work in progress | Not synced; it reaches GCS only after a merged pull request |
+1. Create a branch. Use `<workspace>/<name>`, for example `demo-a/new-checkout-event` (`default/<name>` for the default workspace). If access control is on, members can save from the app only to such branches.
+2. Edit the schemas, in the app or by hand.
+3. Open a pull request to `main` here in GitHub. The app has no button for this.
+4. Merge it. The sync copies the changed files to Google Cloud Storage, and the validator reads them from there.
 
-## Authentication (Workload Identity Federation)
-This repository is configured to use **Keyless Authentication** (Workload Identity Federation) for security.
+Branches starting with `workspace/` or `access/` are requests made by the app. Review and merge them, or close them to cancel.
 
-> **Note**: If you deployed using Terraform, all necessary secrets and Workload Identity pools have been configured automatically.
+## The sync (`sync-to-gcs.yml`)
 
-Required Secrets (User-Managed or Terraform-Managed):
-- `GCS_BUCKET_NAME`: Target GCS bucket.
-- `GCP_WORKLOAD_IDENTITY_PROVIDER`: Full path to the WIF Provider.
-- `GCP_SERVICE_ACCOUNT`: Service Account email used for impersonation.
+- Runs on `main` for changes in `schemas/`. It uploads changed files and removes schemas deleted from the repository. Other branches are never synced.
+- The root `repo.json` is never removed from the bucket. A workspace's `repo.json` is removed only with the whole workspace.
+- A manual run works on `main` only and uploads every schema again. With **Force sync all files**, it also removes parameter repositories left by deleted workspaces.
 
-**Legacy Authentication (JSON Keys)** is disabled by default for security reasons.
+## Checks on pull requests
 
-## UI Configuration
+| Check | Fails when |
+| --- | --- |
+| **Validate Schemas** | A JSON file does not parse, a workspace folder name is not allowed, or `workspaces.json` is broken. It only warns about a missing `event_name` and about files in deeper folders. |
+| **Check access lists** | `access.json` is invalid. On a direct commit to `main` it only warns, and the schema sync goes on. |
 
-In the Events Validator UI environment:
+The checks run when a pull request changes `schemas/`, `workspaces.json`, `access.json`, `.github/` or `README.md`.
 
-```bash
-GITHUB_TOKEN=ghp_xxxxx              # Personal access token or GitHub App token
-SCHEMA_REPO_OWNER=your-org          # GitHub org or username
-SCHEMA_REPO_NAME=event-schemas      # This repository name
-SCHEMA_REPO_PATH=schemas            # Path to schemas folder
-SCHEMA_REPO_DEFAULT_BRANCH=main     # Default branch
+With branch protection from the installer, both checks are required. If only **Validate Schemas** is required (an older installation), add **Check access lists**, so that a broken access list cannot be merged.
+
+## `workspaces.json` and `access.json`
+
+Manage them from the app's **Workspaces** page, which opens a pull request. Edit them by hand only through a pull request. A broken `workspaces.json` hides the workspaces from the app. With access control on, a broken `access.json` locks out everyone except the operator's emergency admins.
+
+`access.json` holds email addresses, and they stay in the Git history.
+
+## Undo
+
+Use the Git history: revert the change and merge. As a second safety net, the bucket keeps old versions of overwritten and deleted files for 30 days by default. If you restore a file in the bucket, fix it here too, or the next sync replaces it.
+
+## CODEOWNERS (optional)
+
+To require approval, add `.github/CODEOWNERS` and turn on **Require review from Code Owners** for `main`. A private repository needs a paid GitHub plan for this. If Terraform manages the protection rule, a full apply of the backend turns that setting off again. Use your own organisation and teams:
+
+```
+# the last matching line wins
+*                      @example-org/validator-admins
+/schemas/demo-a/       @example-org/team-demo-a @example-org/validator-admins
+/access.json           @example-org/validator-admins
+/workspaces.json       @example-org/validator-admins
+/.github/              @example-org/validator-admins
 ```
 
 ## Schema Format
@@ -123,12 +140,8 @@ Above: `event_name` must equal `page_view` (Exact); `page_title` is type-only; `
 
 ## Parameter Repository (repo.json)
 
-The `repo.json` file is a centralized parameter repository that:
-- Defines reusable parameters with their types, descriptions, and categories
-- Tracks which schemas use each parameter (`usedInSchemas` lists schemas where the parameter is a top-level field)
-- Enables bulk updates across all schemas using a parameter
+`repo.json` holds the reusable parameters of one workspace: types, descriptions and categories. `usedInSchemas` lists the schemas where a parameter is a top-level field.
 
-Example:
 ```json
 {
   "currency": {
@@ -140,31 +153,6 @@ Example:
 }
 ```
 
-## Workflows
+## Secrets used by the sync
 
-### Main Sync Workflow (`sync-to-gcs.yml`)
-
-- Syncs to GCS only on push to `main`; the validator reads the bucket root
-- On pull requests to `main` it validates JSON syntax and comments with the changed schemas (no sync)
-- Detects changed files (incremental sync) and removes schemas deleted from the repo. The root `repo.json` is never deleted; a workspace's `schemas/<ws>/repo.json` is removed from the bucket only together with the whole workspace (no `schemas/<ws>/*.json` left in the repo and nothing else under `<ws>/` in the bucket)
-- A manual run (`workflow_dispatch`) syncs only from `main` and always re-uploads every schema (there is no previous commit to diff against), with or without `force_sync`; it does not remove schemas deleted from the repo. With `force_sync` it also removes registries (`<ws>/repo.json`) left in the bucket by workspaces that no longer exist in the repo
-
-## Local Development
-
-To test schemas locally:
-
-```bash
-# Validate JSON syntax
-for f in schemas/*.json; do python3 -c "import json; json.load(open('$f'))"; done
-```
-
-## Contributing
-
-1. Create a feature branch: `git checkout -b feature/new-event-schema`
-2. Add or modify schemas in the `schemas/` directory: directly in `schemas/` for the default workspace,
-   or in `schemas/<workspace>/` (lowercase letters, digits, `-`, `_`) for another workspace. Deeper
-   folders (an archive, say) are allowed, but their files are never synced or read by the validator;
-   the "Validate Schemas" check shows a warning for each of them
-3. Ensure JSON is valid and follows the schema format
-4. Create a pull request
-5. After review and merge, schemas are automatically synced to GCS
+Terraform sets them: `GCS_BUCKET_NAME`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`. The sync signs in with Workload Identity Federation, so no JSON keys are stored.
