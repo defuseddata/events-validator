@@ -1,8 +1,9 @@
 #!/bin/bash
 #
-# Brings the GitHub workflows in the schema repository (GitOps installs) up to the versions that
-# ship with this checkout. Changes reach the repository through a pull request: the script never
-# pushes to the default branch.
+# Brings the GitHub workflows and the README in the schema repository (GitOps installs) up to the
+# versions that ship with this checkout. A README without the shipped title was replaced by the
+# repository's owners and is left alone. Changes reach the repository through a pull request: the
+# script never pushes to the default branch.
 #
 # Why: Terraform installs the sync workflow once. Later versions (for example the one that also
 # syncs schemas/<workspace>/ folders) are not applied to an existing repository, because upgrades
@@ -23,6 +24,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMPLATE_DIR="${EV_TEMPLATE_DIR:-$ROOT/terraform_backend/templates}"
 TFVARS="${EV_TFVARS:-$ROOT/terraform_backend/terraform.tfvars}"
 WORKFLOW_DIR=".github/workflows"
+README="README.md"
 
 usage() {
   cat <<'USAGE'
@@ -66,9 +68,13 @@ if [ -z "${GH_TOKEN:-}" ]; then
   export GH_TOKEN
 fi
 
-FILES="sync-to-gcs.yml"
+FILES="sync-to-gcs.yml $README"
+# Where each file lives in the schema repository and which template it comes from (as in
+# terraform_backend/github_sync.tf).
+repo_path() { if [ "$1" = "$README" ]; then echo "$README"; else echo "$WORKFLOW_DIR/$1"; fi; }
+template()  { if [ "$1" = "$README" ]; then echo "$TEMPLATE_DIR/repo_readme.md"; else echo "$TEMPLATE_DIR/$1"; fi; }
 for f in $FILES; do
-  [ -f "$TEMPLATE_DIR/$f" ] || die "Template $TEMPLATE_DIR/$f not found."
+  [ -f "$(template "$f")" ] || die "Template $(template "$f") not found."
 done
 
 TMP="$(mktemp -d)"
@@ -91,22 +97,28 @@ echo
 
 CHANGED=""
 for f in $FILES; do
-  path="$WORKFLOW_DIR/$f"
+  path="$(repo_path "$f")"
   state=""
   sha=""
   if json="$(gh_get "repos/$REPO/contents/$path?ref=$BASE_SHA")"; then
     sha="$(printf '%s' "$json" | jq -r '.sha // empty')"
     content="$(printf '%s' "$json" | jq -r '.content // empty')"
-    [ -n "$content" ] || die "$path in $REPO has no readable content (a file over 1 MB cannot be fetched this way)."
+    # An empty or over 1 MB README has no content here: not ours, and no reason to stop.
+    [ -n "$content" ] || [ "$f" = "$README" ] || die "$path in $REPO has no readable content (a file over 1 MB cannot be fetched this way)."
     printf '%s' "$content" | base64 -d > "$TMP/remote-$f" 2>/dev/null || die "Cannot decode $path from $REPO."
-    if cmp -s "$TMP/remote-$f" "$TEMPLATE_DIR/$f"; then state="up to date"; else state="differs"; fi
+    if cmp -s "$TMP/remote-$f" "$(template "$f")"; then state="up to date"; else state="differs"; fi
+    # Every shipped version starts with the same title.
+    if [ "$f" = "$README" ] && [ "$state" = "differs" ] \
+       && [ "$(head -n 1 "$TMP/remote-$f" | tr -d '\r')" != "$(head -n 1 "$(template "$f")" | tr -d '\r')" ]; then
+      state="replaced by you, left as is"
+    fi
   elif is_404; then
     state="missing"
   else
     die "Cannot read $path from $REPO: $(head -c 200 "$TMP/err")"
   fi
   printf '  %-22s %s\n' "$f" "$state"
-  if [ "$state" != "up to date" ]; then CHANGED="$CHANGED $f"; fi
+  case "$state" in differs|missing) CHANGED="$CHANGED $f" ;; esac
   echo "$sha" > "$TMP/sha-$f"
 
   # The first generation of the sync workflow lists only schemas/*.json: workspace folders never
@@ -159,17 +171,24 @@ abort_branch() {
 
 for f in $CHANGED; do
   sha="$(cat "$TMP/sha-$f")"
-  jq -nc --arg m "chore(workflows): update $f to the version shipped with events-validator" \
-        --arg c "$(base64 < "$TEMPLATE_DIR/$f" | tr -d '\n')" --arg b "$BRANCH" --arg s "$sha" \
+  jq -nc --arg m "chore: update $f to the version shipped with events-validator" \
+        --arg c "$(base64 < "$(template "$f")" | tr -d '\n')" --arg b "$BRANCH" --arg s "$sha" \
         '{message: $m, content: $c, branch: $b} + (if $s != "" then {sha: $s} else {} end)' \
-    | gh api -X PUT "repos/$REPO/contents/$WORKFLOW_DIR/$f" --input - >/dev/null 2>"$TMP/err" \
+    | gh api -X PUT "repos/$REPO/contents/$(repo_path "$f")" --input - >/dev/null 2>"$TMP/err" \
     || abort_branch "Cannot update $f on $BRANCH: $(head -c 200 "$TMP/err")"
 done
 
-PR_BODY="Updates the workflow files to the versions shipped with events-validator:$(for f in $CHANGED; do printf '\n- `%s`' "$f"; done)
+PR_TITLE="Update the events-validator workflows"
+[ "$CHANGED" != " $README" ] || PR_TITLE="Update the events-validator schema repository README"
+PR_BODY="Updates these files to the versions shipped with events-validator:$(for f in $CHANGED; do printf '\n- `%s`' "$(repo_path "$f")"; done)
 
-Only files under \`$WORKFLOW_DIR/\` change; no schema is touched. Review the diff, then merge."
-PR_JSON="$(jq -nc --arg t "Update the events-validator workflows" --arg h "$BRANCH" --arg b "$BASE" --arg body "$PR_BODY" \
+No schema is touched. Review the diff, then merge."
+case " $CHANGED " in
+  *" $README "*) PR_BODY="$PR_BODY
+
+**\`$README\` is overwritten as a whole.** If you edited it, your text shows as removed lines in the diff: move it to another file or drop \`$README\` from this branch before merging." ;;
+esac
+PR_JSON="$(jq -nc --arg t "$PR_TITLE" --arg h "$BRANCH" --arg b "$BASE" --arg body "$PR_BODY" \
     '{title: $t, head: $h, base: $b, body: $body}' \
   | gh api -X POST "repos/$REPO/pulls" --input - 2>"$TMP/err")" \
   || die "Cannot open the pull request: $(head -c 200 "$TMP/err") (the branch $BRANCH holds the changes)"
@@ -178,4 +197,4 @@ PR_URL="$(printf '%s' "$PR_JSON" | jq -r '.html_url // empty' 2>/dev/null || tru
 [ -n "$PR_URL" ] || die "The pull request call returned no URL. Check $REPO for a pull request from $BRANCH (the branch was kept)."
 
 echo "Pull request: $PR_URL"
-echo "Merge it, then the next schema change uses the updated workflow."
+echo "Review and merge it."

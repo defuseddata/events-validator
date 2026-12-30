@@ -293,6 +293,29 @@ check "the PR summary waits for it" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]
 check "the event decides the level" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); s = wf[\"jobs\"][\"check-access\"][\"steps\"].find { |x| x[\"name\"] == \"Check access.json\" }; exit(s[\"env\"][\"EVENT_NAME\"] == \"\${{ github.event_name }}\")' \"$TEMPLATE\""
 check "a direct commit of access.json runs the workflow" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit((wf[true] || wf[\"on\"])[\"push\"][\"paths\"].include?(\"access.json\"))' \"$TEMPLATE\""
 
+# --- Pull requests without schema changes (workflow update, CODEOWNERS) and branch protection --------
+echo "a pull request that changes only .github/ or README.md still reports the required checks"
+for p in '.github/**' 'README.md'; do
+  check "$p is a pull_request path, not a push path" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); on = wf[true] || wf[\"on\"]; exit(on[\"pull_request\"][\"paths\"].include?(ARGV[1]) && !on[\"push\"][\"paths\"].include?(ARGV[1]))' \"$TEMPLATE\" '$p'"
+done
+check "the check jobs are never skipped" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit(%w[validate check-access].none? { |j| wf[\"jobs\"][j].key?(\"if\") })' \"$TEMPLATE\""
+check "sync never runs on a pull request" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit(wf[\"jobs\"][\"sync-to-gcs\"][\"if\"].include?(\"github.event_name != \x27pull_request\x27\"))' \"$TEMPLATE\""
+
+ruby -ryaml -e '
+  wf = YAML.load_file(ARGV[0])
+  print wf["jobs"]["detect-changes"]["steps"].find { |s| s["name"] == "Detect changed schema files" }["run"]
+' "$TEMPLATE" | sed -e 's/\${{ github\.event_name }}/pull_request/g' -e 's/\${{ inputs\.force_sync }}//g' \
+    -e 's/\${{ github\.event\.pull_request\.base\.sha }}/base-sha/g' -e 's/\${{ github\.event\.before }}//g' \
+    -e 's/\${{ env\.SCHEMA_PATH }}/schemas/g' -e 's/\${{ github\.sha }}/run-sha/g' > "$T/detect.sh"
+# A diff limited to the schema pathspecs is empty for such a pull request.
+mkdir -p "$T/nodiff"; printf '#!/bin/bash\nexit 0\n' > "$T/nodiff/git"; chmod +x "$T/nodiff/git"
+: > "$T/gh-output"
+OUT="$(GITHUB_OUTPUT="$T/gh-output" PATH="$T/nodiff:$PATH" bash -eo pipefail "$T/detect.sh" 2>&1)"; RC=$?
+check "no schema changes: the step passes and reports none" '[ $RC -eq 0 ] && grep -qx "has_changes=false" "$T/gh-output"'
+
+echo "branch protection requires both check jobs, by their names"
+check "required contexts equal the job names" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); line = File.read(ARGV[1])[/^\\s*contexts\\s*=\\s*\\[(.*)\\]/, 1]; exit(line.to_s.scan(/\"([^\"]+)\"/).flatten == %w[validate check-access].map { |j| wf[\"jobs\"][j][\"name\"] })' \"$TEMPLATE\" \"$ROOT/terraform_backend/github_sync.tf\""
+
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

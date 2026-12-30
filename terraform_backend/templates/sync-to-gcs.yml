@@ -18,6 +18,11 @@ on:
       - 'workspaces.json'
       # The UI's access lists: an access change request touches only this file.
       - 'access.json'
+      # Required checks must report on every pull request that is meant to be merged: the workflow
+      # update (./update-workflows.sh: workflow and README) and CODEOWNERS changes. Not push paths:
+      # required checks apply to pull requests only, and a push of these files has nothing to sync.
+      - '.github/**'
+      - 'README.md'
   workflow_dispatch:
     inputs:
       force_sync:

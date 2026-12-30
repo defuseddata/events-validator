@@ -41,9 +41,9 @@ if [ "$input" -eq 1 ]; then echo "BODY $method $path $(cat)" >> "$STUB_LOG"; fi
 base="${STUB_BASE:-main}"
 case "$method $path" in
   "GET repos/o/r") echo "{\"default_branch\":\"$base\"}" ;;
-  "GET repos/o/r/contents/.github/workflows/"*)
+  "GET repos/o/r/contents/"*)
     if [ -n "${STUB_READ_ERROR:-}" ]; then echo "gh: Internal Server Error (HTTP 500)" >&2; exit 1; fi
-    file="${path#repos/o/r/contents/.github/workflows/}"; file="${file%%\?*}"
+    file="${path#repos/o/r/contents/}"; file="${file%%\?*}"; file="${file#.github/workflows/}"
     if [ -f "$STUB_REMOTE/$file" ]; then
       printf '{"sha":"sha-%s","content":"%s"}' "$file" "$(base64 < "$STUB_REMOTE/$file" | awk '{printf "%s\\n", $0}')"
     else
@@ -69,6 +69,9 @@ chmod +x "$T/bin/gh"
 reset() {
   rm -f "$T/templates/"* "$T/remote/"* "$T/log" "$T/log.puts" "$T/log.token"
   printf 'sync: new\n' > "$T/templates/sync-to-gcs.yml"
+  # The README is up to date unless a case changes or removes it.
+  printf '# Shipped title\n\nnew text\n' > "$T/templates/repo_readme.md"
+  cp "$T/templates/repo_readme.md" "$T/remote/README.md"
   unset STUB_BRANCH_EXISTS STUB_READ_ERROR STUB_PROBE_ERROR STUB_PUT_FAIL_AT STUB_PR_NULL STUB_BASE
 }
 
@@ -201,6 +204,36 @@ unset TOKEN_ENV
 printf '  github_token = "INDENTED-TOKEN"\n  schema_repo_owner = "o"\n  schema_repo_name = "r"\n' > "$T/tfvars.indented"
 reset; TFVARS_OVERRIDE="$T/tfvars.indented" run
 check "indented keys in tfvars are read" '[ $RC -eq 0 ] && grep -q "TOKENVALUE INDENTED-TOKEN" "$T/log.token"'
+
+echo "README with the shipped title but older text: same pull request as the workflow, and the body warns"
+reset; printf 'sync: old\n' > "$T/remote/sync-to-gcs.yml"; printf '# Shipped title\r\n\r\nold text\r\n' > "$T/remote/README.md"
+run
+check "report lists it" 'echo "$OUT" | grep -q "README.md *differs"'
+check "report only writes nothing" '[ "$(writes)" -eq 0 ]'
+run --apply --yes
+check "exit 0" '[ $RC -eq 0 ]'
+check "both files written, at their repository paths" '[ "$(grep -c "^BODY PUT repos/o/r/contents/.github/workflows/sync-to-gcs.yml " "$T/log")" -eq 1 ] && [ "$(grep -c "^BODY PUT repos/o/r/contents/README.md " "$T/log")" -eq 1 ]'
+check "the README update carries its sha and the template" '[ "$(bodies PUT contents/README.md ".sha")" = "sha-README.md" ] && [ "$(bodies PUT contents/README.md ".content")" = "$(base64 < "$T/templates/repo_readme.md" | tr -d "\n")" ]'
+check "one pull request" '[ "$(bodies POST pulls ".head" | grep -c .)" -eq 1 ]'
+check "the body says the README is overwritten" 'bodies POST pulls ".body" | grep -q "README.md\` is overwritten as a whole"'
+
+echo "only the README is missing: added, titled as a README update"
+reset; cp "$T/templates/sync-to-gcs.yml" "$T/remote/"; rm "$T/remote/README.md"
+run --apply --yes
+check "exit 0" '[ $RC -eq 0 ]'
+check "only the README is written, without a sha" '[ "$(grep -c "^BODY PUT " "$T/log")" -eq 1 ] && [ "$(bodies PUT contents/README.md ".sha // \"none\"")" = "none" ]'
+check "the title names the README" 'bodies POST pulls ".title" | grep -q "README"'
+
+echo "a README replaced by the owners is left alone"
+reset; cp "$T/templates/sync-to-gcs.yml" "$T/remote/"; printf '# Our team schemas\n' > "$T/remote/README.md"
+run --apply --yes
+check "exit 0" '[ $RC -eq 0 ]'
+check "says so" 'echo "$OUT" | grep -q "README.md *replaced by you, left as is"'
+check "nothing to update, no writes" 'echo "$OUT" | grep -q "Nothing to update" && [ "$(writes)" -eq 0 ]'
+reset; printf 'sync: old\n' > "$T/remote/sync-to-gcs.yml"; : > "$T/remote/README.md"
+run --apply --yes
+check "an empty README does not stop the workflow update" '[ $RC -eq 0 ] && [ "$(grep -c "^BODY PUT " "$T/log")" -eq 1 ]'
+check "the body does not mention the README" '! bodies POST pulls ".body" | grep -q "README"'
 
 echo "bad input"
 reset; run --nonsense

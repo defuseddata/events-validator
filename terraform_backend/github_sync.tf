@@ -168,7 +168,8 @@ resource "github_branch_protection" "main" {
 
   required_status_checks {
     strict   = true
-    contexts = ["Validate Schemas"]
+    # A context is the job's `name` in templates/sync-to-gcs.yml.
+    contexts = ["Validate Schemas", "Check access lists"]
   }
 
   required_pull_request_reviews {
