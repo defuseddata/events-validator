@@ -34,7 +34,12 @@ IAP_ISSUER = "https://cloud.google.com/iap"
 IAP_KEYS_URL = "https://www.gstatic.com/iap/verify/public_key"
 CLOCK_SKEW_SECONDS = 30
 KEYS_TTL_SECONDS = 3600
+# Cached keys stay usable while downloads fail, but not forever: Google may have withdrawn one.
+KEYS_MAX_STALE_SECONDS = 24 * 3600
 KEYS_REFRESH_MIN_SECONDS = 60
+KEYS_BACKOFF_SECONDS = 60     # no new download this long after a failed one, while keys are cached
+KEYS_EMPTY_BACKOFF_SECONDS = 5  # shorter with no keys at all: then nobody can get in
+KEYS_WAIT_SECONDS = 6         # for a download another session is doing
 
 SOURCE_IAP = "iap"
 SOURCE_LOCAL_DEV = "local-dev"
@@ -79,32 +84,65 @@ class KeyCache:
         self._keys: Dict[str, str] = {}
         self._fetched_at: Optional[float] = None
         self._forced_at: Optional[float] = None
+        self._failed_at: Optional[float] = None  # set until a download works again
+        self._flight: Optional[threading.Event] = None  # set while somebody is downloading
 
     def get(self, kid: str) -> Dict[str, str]:
-        """{kid: PEM} for `kid`; IdentityError when the key cannot be had."""
+        """{kid: PEM} for `kid`; IdentityError when the key cannot be had.
+
+        A cached key stays usable when a download fails, for at most KEYS_MAX_STALE_SECONDS.
+        """
+        leader = False
         with self._lock:
             now = self._clock()
-            fresh = self._fetched_at is not None and now - self._fetched_at < KEYS_TTL_SECONDS
-            refresh = not fresh
-            # An unknown key id may mean that the keys rotated. Anybody can send one, so the
-            # extra download is limited to one a minute.
-            if fresh and kid not in self._keys:
-                if self._forced_at is None or now - self._forced_at >= KEYS_REFRESH_MIN_SECONDS:
-                    self._forced_at = now
-                    refresh = True
-            if refresh:
-                try:
-                    keys = self._fetch()
-                    if not isinstance(keys, dict) or not keys:
-                        raise ValueError("no keys in the answer")
-                    self._keys, self._fetched_at = dict(keys), now
-                except Exception as e:  # noqa: BLE001
-                    print(f"Could not download the IAP public keys: {type(e).__name__}")
-                    if not fresh:
-                        raise IdentityError("The IAP public keys could not be downloaded.") from e
-            if kid not in self._keys:
-                raise IdentityError("The token is signed with an unknown key.")
-            return {kid: self._keys[kid]}
+            fresh = self._is_fresh(now)
+            backoff = KEYS_BACKOFF_SECONDS if self._keys else KEYS_EMPTY_BACKOFF_SECONDS
+            wanted = ((not fresh or kid not in self._keys)
+                      and (self._failed_at is None or now - self._failed_at >= backoff))
+            flight = self._flight
+            if wanted and flight is None:
+                # An unknown key id may mean that the keys rotated. Anybody can send one, so the
+                # extra download is limited to one a minute.
+                if fresh:
+                    wanted = self._forced_at is None or now - self._forced_at >= KEYS_REFRESH_MIN_SECONDS
+                    if wanted:
+                        self._forced_at = now
+                if wanted:
+                    flight = self._flight = threading.Event()
+                    leader = True
+        if leader:
+            self._download(flight)
+        elif flight is not None and kid not in self._keys:
+            flight.wait(KEYS_WAIT_SECONDS)
+        with self._lock:
+            now = self._clock()
+            usable = self._fetched_at is not None and now - self._fetched_at < KEYS_MAX_STALE_SECONDS
+            if kid in self._keys and usable:
+                return {kid: self._keys[kid]}
+            if not self._is_fresh(now):
+                raise IdentityError("The IAP public keys could not be downloaded.")
+            raise IdentityError("The token is signed with an unknown key.")
+
+    def _is_fresh(self, now: float) -> bool:
+        return self._fetched_at is not None and now - self._fetched_at < KEYS_TTL_SECONDS
+
+    def _download(self, flight: threading.Event) -> None:
+        try:
+            keys = self._fetch()
+            if not isinstance(keys, dict) or not keys:
+                raise ValueError("no keys in the answer")
+            with self._lock:
+                self._keys, self._fetched_at, self._failed_at = dict(keys), self._clock(), None
+        except Exception as e:  # noqa: BLE001
+            with self._lock:
+                if self._failed_at is None:  # once per outage
+                    cached = "; going on with the cached ones" if self._keys else ""
+                    print(f"Could not download the IAP public keys: {type(e).__name__}{cached}")
+                self._failed_at = self._clock()
+        finally:
+            with self._lock:
+                self._flight = None
+            flight.set()
 
 
 _key_cache = KeyCache()

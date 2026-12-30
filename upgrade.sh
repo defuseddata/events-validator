@@ -244,7 +244,7 @@ if [ -n "$(tfvar schema_repo_name)" ]; then
   fi
   if ! "$ROOT/update-workflows.sh" > "$TMP/workflows.txt" 2>&1; then
     echo "Error: the schema repository cannot be read with the GitHub token:" >&2
-    sed -E 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/***/g' "$TMP/workflows.txt" | head -5 >&2
+    sed -E 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/***/g' "$TMP/workflows.txt" | head -5 >&2 || true
     exit 1
   fi
   if grep -q "Nothing to update" "$TMP/workflows.txt"; then WORKFLOWS_STATE="up to date"; else WORKFLOWS_STATE="needs update"; fi

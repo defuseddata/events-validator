@@ -86,7 +86,9 @@ case "$MODE" in
     # Any .json object, in the bucket root (default workspace) or under a workspace prefix. `_access/`
     # (the UI's access list and its history, created by install.sh) holds no schemas.
     if gcloud storage ls "gs://$TARGET/**.json" >"$TMP/ls" 2>"$TMP/err"; then
-      if grep -v -F "gs://$TARGET/_access/" "$TMP/ls" | grep -q .; then
+      # True when any line is outside `_access/`. No pipe: with a long listing `grep -q` would stop
+      # early, the producer would die of SIGPIPE and pipefail would turn "found" into "not found".
+      if grep -q -v -F "gs://$TARGET/_access/" "$TMP/ls"; then
         echo "The bucket $TARGET already holds schemas: the sample schemas are not added."
         exit 3
       fi

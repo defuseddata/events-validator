@@ -24,6 +24,7 @@ ACCESS_BLOB = "_access/access.json"  # `_` cannot start a workspace id, so no wo
 CACHE_SECONDS = 60
 GRACE_SECONDS = 300
 RETRY_SECONDS = 10  # after a failed read, so that every rerun does not wait for a timeout
+WAIT_SECONDS = 25   # for a read another session is doing, when there is nothing to show meanwhile
 
 OK = "ok"
 STALE = "stale"              # could not refresh; `access` is the last good version
@@ -88,57 +89,110 @@ def read_file() -> Optional[Tuple[bytes, str]]:
 
 
 class AccessStore:
+    """One thread at a time reads the file, outside the lock: a slow GitHub must not hold up
+    the sessions that already have something recent enough to go on."""
+
     def __init__(self, read: Callable[[], Optional[Tuple[bytes, str]]] = read_file,
                  clock: Callable[[], float] = time.monotonic):
         self._read = read
         self._clock = clock
         self._lock = threading.Lock()
+        self._generation = 0
+        self._flight: Optional[threading.Event] = None  # set while somebody is reading
         self.invalidate()
 
     def invalidate(self) -> None:
         """Forget everything (after a write). The old version is not kept as a fallback either:
-        it may still list somebody who has just been removed."""
+        it may still list somebody who has just been removed. A read already under way may have
+        seen the old file, so its answer is thrown away."""
         with self._lock:
             self._state: Optional[AccessState] = None
             self._checked_at = 0.0
             self._good: Optional[AccessState] = None
             self._good_at = 0.0
+            self._generation += 1
+            if self._flight is not None:
+                self._flight.set()
+                self._flight = None
 
-    def load(self) -> AccessState:
-        with self._lock:
-            now = self._clock()
-            if self._state is not None:
-                failed = self._state.status in (STALE, UNAVAILABLE)
-                if now - self._checked_at < (RETRY_SECONDS if failed else CACHE_SECONDS):
+    def load(self, max_age: Optional[float] = None) -> AccessState:
+        """`max_age`: read again when the answer is older than this (never below RETRY_SECONDS)."""
+        deadline = time.monotonic() + WAIT_SECONDS
+        while True:
+            with self._lock:
+                now = self._clock()
+                state = self._state
+                if state is not None:
+                    failed = state.status in (STALE, UNAVAILABLE)
+                    age = RETRY_SECONDS if failed else CACHE_SECONDS
+                    if max_age is not None:
+                        age = min(age, max(max_age, RETRY_SECONDS))
                     # The grace period can end between two retries.
-                    if self._state.status == STALE and now - self._good_at > GRACE_SECONDS:
-                        self._state = AccessState(UNAVAILABLE, error=self._state.error)
-                    return self._state
-            self._state = self._refresh(now)
-            self._checked_at = now
-            return self._state
+                    if state.status == STALE and now - self._good_at > GRACE_SECONDS:
+                        state = self._state = AccessState(UNAVAILABLE, error=state.error)
+                    if now - self._checked_at < age:
+                        return state
+                flight, generation = self._flight, self._generation
+                if flight is None:
+                    flight = self._flight = threading.Event()
+                    leader = True
+                else:
+                    leader = False
+                    # Somebody is reading: go on with what there is, unless it is too old to trust.
+                    if state is not None and (state.access is None or now - self._good_at <= GRACE_SECONDS):
+                        return state
+            if leader:
+                state = self._refresh(flight, generation, now)
+                if state is not None:
+                    return state
+            elif not flight.wait(max(0.0, deadline - time.monotonic())):
+                return AccessState(UNAVAILABLE, error="The access list is taking too long to load.")
+            else:
+                with self._lock:
+                    if generation == self._generation and self._state is not None:
+                        return self._state
 
-    def _refresh(self, now: float) -> AccessState:
+    def _refresh(self, flight: threading.Event, generation: int, started: float) -> Optional[AccessState]:
+        """Read and store the answer; None when `invalidate()` made it obsolete meanwhile."""
+        state, error, readable = None, None, True
         try:
-            found = self._read()
-            if found is None:
-                self._good = None
-                return AccessState(MISSING)
-            content, revision = found
-            state = AccessState(OK, access=parse_access(content), revision=revision)
-        except AccessListError as e:
-            self._good = None
-            print(f"access.json is not usable: {e}")
-            return AccessState(INVALID, error=str(e))
-        except Exception as e:  # noqa: BLE001  (any other failure is "could not read")
-            error = str(e) if isinstance(e, ReadError) else type(e).__name__
-            print(f"Could not read the access list: {error}")
-            if self._good is not None and now - self._good_at <= GRACE_SECONDS:
-                return AccessState(STALE, access=self._good.access, error=error,
-                                   revision=self._good.revision)
-            return AccessState(UNAVAILABLE, error=error)
-        self._good, self._good_at = state, now
-        return state
+            try:
+                found = self._read()
+                if found is None:
+                    state = AccessState(MISSING)
+                else:
+                    content, revision = found
+                    state = AccessState(OK, access=parse_access(content), revision=revision)
+            except AccessListError as e:
+                print(f"access.json is not usable: {e}")
+                state = AccessState(INVALID, error=str(e))
+            except Exception as e:  # noqa: BLE001  (any other failure is "could not read")
+                error = str(e) if isinstance(e, ReadError) else type(e).__name__
+                print(f"Could not read the access list: {error}")
+                readable = False
+            with self._lock:
+                if generation != self._generation:
+                    return None
+                checked_at = started
+                if readable:
+                    if state.status == OK:
+                        self._good, self._good_at = state, started
+                    else:
+                        self._good = None
+                else:
+                    checked_at = self._clock()  # the retry pause starts when the read gave up
+                    if self._good is not None and checked_at - self._good_at <= GRACE_SECONDS:
+                        state = AccessState(STALE, access=self._good.access, error=error,
+                                            revision=self._good.revision)
+                    else:
+                        state = AccessState(UNAVAILABLE, error=error)
+                self._state, self._checked_at = state, checked_at
+                return state
+        finally:
+            with self._lock:
+                if self._flight is flight:
+                    self._flight = None
+            flight.set()
 
 
 _store = AccessStore()
@@ -151,3 +205,9 @@ def load() -> AccessState:
 
 def invalidate() -> None:
     _store.invalidate()
+
+
+def refresh_if_due() -> AccessState:
+    """Read again if the last read is at least RETRY_SECONDS old ("Try again"): unlike
+    `invalidate()`, nobody can use it to force one read after another."""
+    return _store.load(max_age=RETRY_SECONDS)

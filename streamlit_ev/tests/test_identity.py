@@ -149,8 +149,9 @@ class KeyCacheTests(Base):
                 self.keys.get("k2")  # forced refresh fails
             self.keys.get("k1")      # the valid cache still serves
             self.now += identity.KEYS_TTL_SECONDS
+            self.keys.get("k1")      # expired and no download: the cached key goes on serving
             with self.assertRaises(identity.IdentityError):
-                self.keys.get("k1")  # expired and no download: refuse
+                self.keys.get("k2")
 
     def test_no_keys_no_identity(self):
         self.fetch.keys = {}

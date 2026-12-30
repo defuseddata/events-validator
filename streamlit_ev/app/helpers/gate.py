@@ -129,7 +129,7 @@ def _closed_screen(identity) -> None:
             st.markdown("Nothing was changed or lost. Ask your technical contact to check it.")
             st.markdown(f"You are signed in as `{identity.email}`.")
         if st.button("Try again", icon=":material/refresh:", key="access_retry"):
-            access_store.invalidate()
+            access_store.refresh_if_due()
             st.rerun()
 
 

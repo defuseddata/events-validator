@@ -65,6 +65,9 @@ case "$1 $2" in
     case "${STUB_LS:-none}" in
       found) echo "gs://my-bucket/x.json" ;;
       access) printf '%s\n' gs://my-bucket/_access/access.json gs://my-bucket/_access/history/20261229-101500.json ;;
+      long)  printf '%s\n' gs://my-bucket/_access/access.json
+             awk 'BEGIN { for (i = 1; i <= 20000; i++) printf "gs://my-bucket/team-a/event_%05d.json\n", i }' ;;
+      long_access) awk 'BEGIN { for (i = 1; i <= 20000; i++) printf "gs://my-bucket/_access/history/%05d.json\n", i }' ;;
       mixed) printf '%s\n' gs://my-bucket/_access/access.json gs://my-bucket/team-a/x.json ;;
       none)  echo "ERROR: (gcloud.storage.ls) One or more URLs matched no objects." >&2; exit 1 ;;
       *)     echo "ERROR: (gcloud.storage.ls) HTTPError 403: forbidden" >&2; exit 1 ;;
@@ -143,6 +146,12 @@ fresh; STUB_LS=access run bucket my-bucket
 check "only _access/: the samples are copied" '[ $RC -eq 0 ] && grep -q "storage cp --no-clobber .*/repo.json gs://my-bucket/repo.json" "$CASE/calls"'
 fresh; STUB_LS=mixed run bucket my-bucket
 check "_access/ and a workspace schema: exits 3 and uploads nothing" '[ $RC -eq 3 ] && ! grep -q "storage cp" "$CASE/calls"'
+
+echo "bucket: a long listing (more than a pipe holds)"
+fresh; STUB_LS=long run bucket my-bucket
+check "thousands of schemas: exits 3 and uploads nothing" '[ $RC -eq 3 ] && ! grep -q "storage cp" "$CASE/calls"'
+fresh; STUB_LS=long_access run bucket my-bucket
+check "thousands of _access/ objects only: the samples are copied" '[ $RC -eq 0 ] && grep -q "storage cp" "$CASE/calls"'
 
 echo "bucket: a listing error is not read as an empty bucket"
 fresh; STUB_LS=error run bucket my-bucket
