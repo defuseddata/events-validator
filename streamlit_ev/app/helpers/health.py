@@ -1,5 +1,5 @@
 """
-Installation health checks for the Admin page. There is no UI here, only data.
+Installation health checks for the Workspaces page. There is no UI here, only data.
 
 Each check returns one result:
     {"check": ..., "state": ok|warn|error|unknown|skipped,

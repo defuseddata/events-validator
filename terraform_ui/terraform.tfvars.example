@@ -30,7 +30,7 @@ streamlit_image_tag = "latest"
 # allow_save_to_default_branch = false  # true lets the UI save straight to main (production); false = branch + pull request
 
 # --- Validator Endpoint (Optional) ---
-# Shown on the Admin page and used by its health check. Values come from terraform_backend outputs.
+# Shown on the Workspaces page and used by its health check. Values come from terraform_backend outputs.
 # validator_gateway_host = "demo-gateway-xxxxxxxx.ew.gateway.dev"  # output api_gateway_url
 # validator_api_key      = "xxxxxxxx"                             # output api_key (sensitive)
 # validator_api_key_uid  = "00000000-0000-0000-0000-000000000000"  # gcloud services api-keys list

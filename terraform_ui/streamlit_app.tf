@@ -109,7 +109,7 @@ resource "google_cloud_run_v2_service" "streamlit_ui" {
         name  = "ALLOW_SAVE_TO_DEFAULT_BRANCH"
         value = var.allow_save_to_default_branch ? "true" : "false"
       }
-      # Validator endpoint, for the Admin page and the health check. Each is set only when configured.
+      # Validator endpoint, for the Workspaces page and the health check. Each is set only when configured.
       dynamic "env" {
         for_each = var.validator_gateway_host != "" ? [1] : []
         content {

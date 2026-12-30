@@ -1,5 +1,5 @@
 """
-Read-only facts for the Admin page: schema count and last change per workspace, bucket folder
+Read-only facts for the Workspaces page: schema count and last change per workspace, bucket folder
 problems and the waiting requests. No UI here.
 
 Everything is cached for a short while, failures included: the page renders on every click, and

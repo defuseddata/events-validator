@@ -1,5 +1,5 @@
 """
-Create, rename and delete workspaces. There is no UI here; the Admin page calls these functions.
+Create, rename and delete workspaces. There is no UI here; the Workspaces page calls these functions.
 
 GitHub mode: nothing is written to the default branch. Each operation is ONE commit on a new
 branch `workspace/<action>/<id>/<UTC timestamp>` plus a pull request. A person approves it by

@@ -48,7 +48,7 @@ def check() -> None:
 
 
 def render_notices(page: str) -> None:
-    """Banners about the state of access control. "Not enforced" is shown on the Admin page only."""
+    """Banners about the state of access control. "Not enforced" is shown on the Workspaces page only."""
     enforced = authz.is_enforced()
     if not enforced and page != "admin":
         return

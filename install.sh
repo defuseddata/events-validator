@@ -957,7 +957,7 @@ if ! echo "$USERS_TF_LIST" | grep -q -i -F "\"user:$ADMIN_EMAIL\""; then
     echo -e "${YELLOW}Added the first admin to the authorized users -> user:$ADMIN_EMAIL${NC}"
 fi
 
-# The validator's endpoint, for the UI's Admin page and health check.
+# The validator's endpoint, for the UI's Workspaces page and health check.
 if [ -z "$API_URL" ] || [ -z "$API_KEY" ]; then
     echo ""
     echo "The gateway address and API key are not in the Terraform outputs. Enter them, or leave empty to skip."

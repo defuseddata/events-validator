@@ -1,5 +1,5 @@
 """
-Admin page: the workspaces of this installation.
+Workspaces page (page key "admin"): the workspaces of this installation.
 
 Content and layout follow the accepted mockup (v4.3). Native Streamlit only.
 Requests are built by `helpers/workspace_admin` and, for the access lists, `helpers/access_admin`;

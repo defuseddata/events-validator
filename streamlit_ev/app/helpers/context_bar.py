@@ -23,7 +23,7 @@ from helpers.workspace import (
 QUERY_PARAM = "ws"
 SELECT_KEY = "context_ws"
 _PENDING_KEY = "context_pending_ws"      # target waiting for the "unsaved changes" answer
-_AFTER_KEY = "context_after_switch_page"  # page to open once the switch happens (Admin page)
+_AFTER_KEY = "context_after_switch_page"  # page to open once the switch happens (Workspaces page)
 _DIALOG_EPOCH_KEY = "context_dialog_epoch"
 _SEEN_PARAM_KEY = "context_seen_ws_param"
 _LIST_OK_KEY = "context_ws_list_ok"

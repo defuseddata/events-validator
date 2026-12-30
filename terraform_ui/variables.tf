@@ -114,7 +114,7 @@ variable "ui_max_instances" {
   default     = 2
 }
 
-# --- Validator Endpoint (Admin page and health check) ---
+# --- Validator Endpoint (Workspaces page and health check) ---
 
 variable "validator_gateway_host" {
   description = "Host name of the validator's API Gateway (terraform_backend output api_gateway_url). Empty: the UI shows no endpoint address and skips the endpoint check."
