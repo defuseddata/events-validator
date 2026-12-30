@@ -39,7 +39,12 @@ KEYS_MAX_STALE_SECONDS = 24 * 3600
 KEYS_REFRESH_MIN_SECONDS = 60
 KEYS_BACKOFF_SECONDS = 60     # no new download this long after a failed one, while keys are cached
 KEYS_EMPTY_BACKOFF_SECONDS = 5  # shorter with no keys at all: then nobody can get in
-KEYS_WAIT_SECONDS = 6         # for a download another session is doing
+KEYS_FETCH_TIMEOUT = (3, 5)   # seconds to connect, seconds per read
+# For a download another session is doing: longer than a slow but working download (a connect
+# plus a read timeout), so nobody gives up on keys that are about to arrive. The timeouts do not cap
+# the total time (DNS, several addresses, a trickling answer), so a waiter can still give up first;
+# it then sees the unconfirmed screen and a reload gets in.
+KEYS_WAIT_SECONDS = 12
 
 SOURCE_IAP = "iap"
 SOURCE_LOCAL_DEV = "local-dev"
@@ -68,7 +73,7 @@ class IdentityError(Exception):
 
 def _fetch_keys() -> Dict[str, str]:
     """IAP's public keys: {kid: PEM}."""
-    response = requests.get(IAP_KEYS_URL, timeout=5)
+    response = requests.get(IAP_KEYS_URL, timeout=KEYS_FETCH_TIMEOUT)
     response.raise_for_status()
     return response.json()
 
@@ -96,6 +101,7 @@ class KeyCache:
         with self._lock:
             now = self._clock()
             fresh = self._is_fresh(now)
+            have_key = kid in self._keys and self._is_usable(now)
             backoff = KEYS_BACKOFF_SECONDS if self._keys else KEYS_EMPTY_BACKOFF_SECONDS
             wanted = ((not fresh or kid not in self._keys)
                       and (self._failed_at is None or now - self._failed_at >= backoff))
@@ -112,16 +118,18 @@ class KeyCache:
                     leader = True
         if leader:
             self._download(flight)
-        elif flight is not None and kid not in self._keys:
+        elif flight is not None and not have_key:  # missing or too old: the download may bring it
             flight.wait(KEYS_WAIT_SECONDS)
         with self._lock:
             now = self._clock()
-            usable = self._fetched_at is not None and now - self._fetched_at < KEYS_MAX_STALE_SECONDS
-            if kid in self._keys and usable:
+            if kid in self._keys and self._is_usable(now):
                 return {kid: self._keys[kid]}
             if not self._is_fresh(now):
                 raise IdentityError("The IAP public keys could not be downloaded.")
             raise IdentityError("The token is signed with an unknown key.")
+
+    def _is_usable(self, now: float) -> bool:
+        return self._fetched_at is not None and now - self._fetched_at < KEYS_MAX_STALE_SECONDS
 
     def _is_fresh(self, now: float) -> bool:
         return self._fetched_at is not None and now - self._fetched_at < KEYS_TTL_SECONDS

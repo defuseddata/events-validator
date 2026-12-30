@@ -7,6 +7,9 @@ Writing is not done here (`access_admin`, later). After a write, call `invalidat
 The answer is cached in the process for CACHE_SECONDS. When the file cannot be *read*, the last
 good version is used for at most GRACE_SECONDS since it was last read, then nothing: the app
 closes. A file that is missing or invalid is a definite answer and closes it at once.
+
+One script run gets one answer: what `load()` returned first is what it returns until the next
+rerun, so that the checks within a run cannot contradict each other.
 """
 
 import base64
@@ -16,6 +19,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
 import requests
+from streamlit.runtime.scriptrunner_utils.script_run_context import get_script_run_ctx
 
 from helpers.access_model import MAX_BYTES, AccessList, AccessListError, parse_access
 
@@ -88,6 +92,20 @@ def read_file() -> Optional[Tuple[bytes, str]]:
     return _read_github() if storage.is_github_mode() else _read_gcs()
 
 
+_RUN_MEMO = "_access_run_memo"  # attribute of the script run context: (run, store, state)
+
+
+def _current_run() -> Tuple[object, object]:
+    """(context, marker of the current run), (None, None) outside a Streamlit script run.
+
+    Streamlit keeps one context per session and replaces this set at the start of every run,
+    also of a fragment or dialog rerun, which never reaches `gate.check()`. So the marker is
+    right without anybody having to announce a new run."""
+    ctx = get_script_run_ctx(suppress_warning=True)
+    run = getattr(ctx, "widget_ids_this_run", None)
+    return (None, None) if run is None else (ctx, run)
+
+
 class AccessStore:
     """One thread at a time reads the file, outside the lock: a slow GitHub must not hold up
     the sessions that already have something recent enough to go on."""
@@ -114,9 +132,27 @@ class AccessStore:
             if self._flight is not None:
                 self._flight.set()
                 self._flight = None
+        # The run that has just written must see the result of it.
+        ctx, _ = _current_run()
+        if ctx is not None:
+            setattr(ctx, _RUN_MEMO, None)
 
     def load(self, max_age: Optional[float] = None) -> AccessState:
-        """`max_age`: read again when the answer is older than this (never below RETRY_SECONDS)."""
+        """The same answer for the whole script run, unless this session calls `invalidate()`.
+
+        `max_age`: ask for an answer no older than this (never below RETRY_SECONDS), also within
+        a run that already has one."""
+        ctx, run = _current_run()
+        if ctx is not None and max_age is None:
+            memo = getattr(ctx, _RUN_MEMO, None)
+            if memo is not None and memo[0] is run and memo[1] is self:
+                return memo[2]
+        state = self._load(max_age)
+        if ctx is not None:
+            setattr(ctx, _RUN_MEMO, (run, self, state))
+        return state
+
+    def _load(self, max_age: Optional[float]) -> AccessState:
         deadline = time.monotonic() + WAIT_SECONDS
         while True:
             with self._lock:
