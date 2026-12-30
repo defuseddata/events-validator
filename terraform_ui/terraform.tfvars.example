@@ -29,6 +29,17 @@ streamlit_image_tag = "latest"
 # schema_repo_branch     = "main"
 # allow_save_to_default_branch = false  # true lets the UI save straight to main (production); false = branch + pull request
 
+# --- Validator Endpoint (Optional) ---
+# Shown on the Admin page and used by its health check. Values come from terraform_backend outputs.
+# validator_gateway_host = "demo-gateway-xxxxxxxx.ew.gateway.dev"  # output api_gateway_url
+# validator_api_key      = "xxxxxxxx"                             # output api_key (sensitive)
+# validator_api_key_uid  = "00000000-0000-0000-0000-000000000000"  # gcloud services api-keys list
+
+# --- Access Control (Optional) ---
+# "off" (default) or "enforced". "enforced" needs break_glass_admins; they must also be in authorized_users.
+# access_control     = "off"
+# break_glass_admins = ["admin@example.com"]
+
 # Security & Infrastructure Mode
 # true  = Creates a Classic Global Load Balancer (Costly ~$18/mo, but standard IAP)
 # false = Uses Cloud Run Direct Integration (Cheaper/Free , Preview feature) or pure Proxy

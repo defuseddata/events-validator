@@ -20,7 +20,8 @@ Installs Event Validator in a NEW project. It writes both terraform.tfvars files
 `terraform apply`, which on an existing installation replaces your settings. An existing
 installation is therefore refused unless --reinstall is given. --reinstall backs up the tfvars
 files and the Terraform state first. Your schemas are never overwritten: the sample schemas are
-loaded only into a repository or bucket that has no schemas at all.
+loaded only into a repository or bucket that has no schemas at all. The same goes for access.json
+(the UI's access lists): it is created with the first admin only when there is none.
 USAGE
 }
 
@@ -583,6 +584,50 @@ else
     LOG_ACTUAL_VALUES="true"
 fi
 
+# First admin of the UI: asked before any file is written, because access.json is created before
+# Terraform protects the branch.
+echo ""
+echo -e "${BLUE}--- First admin of the UI ---${NC}"
+echo "One person who manages the access lists (access.json) and can always get in (break-glass)."
+ADMIN_DEFAULT="$(gcloud config get-value account 2>/dev/null || true)"
+case "$ADMIN_DEFAULT" in *.gserviceaccount.com) ADMIN_DEFAULT="" ;; esac
+ADMIN_DEFAULT="$(./ui-setup.sh check-email "$ADMIN_DEFAULT" 2>/dev/null || true)"
+while true; do
+    read -r -p "First admin email${ADMIN_DEFAULT:+ [$ADMIN_DEFAULT]}: " INPUT_ADMIN
+    if ADMIN_EMAIL="$(./ui-setup.sh check-email "${INPUT_ADMIN:-$ADMIN_DEFAULT}")"; then break; fi
+done
+
+# --reinstall keeps the access settings it finds; a new installation starts with what is chosen here.
+OLD_ACCESS_CONTROL=""
+OLD_BREAK_GLASS=""
+if [ -f terraform_ui/terraform.tfvars ]; then
+    OLD_ACCESS_CONTROL="$(awk -F'"' '/^[[:space:]]*access_control[[:space:]]*=/ { print $2; exit }' terraform_ui/terraform.tfvars)"
+    # The list may span several lines: read from the key to the closing bracket.
+    OLD_BREAK_GLASS="$(awk -F'"' '/^[[:space:]]*break_glass_admins[[:space:]]*=/ { on = 1 } on { for (i = 2; i <= NF; i += 2) print $i; if (index($0, "]")) exit }' terraform_ui/terraform.tfvars)"
+    ACCESS_CONTROL="${OLD_ACCESS_CONTROL:-off}"
+    echo "Access control stays \"$ACCESS_CONTROL\", as in the existing installation."
+else
+    echo ""
+    echo "With access control on, the UI shows each person only the workspaces listed for them."
+    echo "Off: everyone who passes IAP can use everything. You can turn it on later (access_control in terraform_ui)."
+    read -p "Turn access control on now? (y/N) " INPUT_ENFORCE
+    if [[ "$INPUT_ENFORCE" =~ ^[Yy] ]]; then ACCESS_CONTROL="enforced"; else ACCESS_CONTROL="off"; fi
+fi
+BREAK_GLASS_TF="\"$ADMIN_EMAIL\""
+for a in $OLD_BREAK_GLASS; do
+    if [ "$a" != "$ADMIN_EMAIL" ]; then BREAK_GLASS_TF="$BREAK_GLASS_TF, \"$a\""; fi
+done
+
+# Creates access.json only when there is none. A failure does not stop the installation.
+create_access_list() { # <repo|bucket> <target>
+    local rc=0
+    ./ui-setup.sh access-create "$1" "$2" "$ADMIN_EMAIL" || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+        echo -e "${RED}access.json was not created. Retry later: ./ui-setup.sh access-create $1 $2 $ADMIN_EMAIL${NC}"
+        echo "Until then only the break-glass admin can get in if access control is on."
+    fi
+}
+
 # Backend Configuration Gen
 echo ""
 echo -e "${BLUE}Generating backend terraform.tfvars...${NC}"
@@ -638,6 +683,17 @@ elif [ -n "$GITHUB_TOKEN" ] && [ -n "$SCHEMA_REPO_NAME" ]; then
     echo ""
     echo -e "${YELLOW}The repository $SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME does not exist yet, so the sample schemas are not added.${NC}"
     echo "Once it exists: ./seed-samples.sh repo $SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME"
+fi
+
+# --- access.json (repository) ---
+# Before Terraform, like the samples: the branch is not protected yet. The branch is the one the
+# UI reads (schema_repo_branch below).
+if [ -n "$GITHUB_TOKEN" ] && [ -n "$SCHEMA_REPO_OWNER" ] && [ -n "$SCHEMA_REPO_NAME" ]; then
+    if gh repo view "$SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME" &> /dev/null; then
+        GH_TOKEN="$GITHUB_TOKEN" EV_ACCESS_BRANCH=main create_access_list repo "$SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME"
+    else
+        echo -e "${YELLOW}Once the repository exists: ./ui-setup.sh access-create repo $SCHEMA_REPO_OWNER/$SCHEMA_REPO_NAME $ADMIN_EMAIL${NC}"
+    fi
 fi
 
 # --- Step 3: Backend Deployment ---
@@ -713,6 +769,11 @@ else
    else
        echo -e "${GREEN}✓ Found existing backend variables.${NC}"
    fi
+fi
+
+# --- access.json (bucket, installations without a repository) ---
+if [ -z "$GITHUB_TOKEN" ] && [ -n "$SCHEMAS_BUCKET" ]; then
+    create_access_list bucket "$SCHEMAS_BUCKET"
 fi
 
 echo ""
@@ -890,6 +951,25 @@ while true; do
     break
 done
 
+# The first admin must get past IAP, so the address is listed by itself.
+if ! echo "$USERS_TF_LIST" | grep -q -i -F "\"user:$ADMIN_EMAIL\""; then
+    USERS_TF_LIST="${USERS_TF_LIST%]}, \"user:$ADMIN_EMAIL\"]"
+    echo -e "${YELLOW}Added the first admin to the authorized users -> user:$ADMIN_EMAIL${NC}"
+fi
+
+# The validator's endpoint, for the UI's Admin page and health check.
+if [ -z "$API_URL" ] || [ -z "$API_KEY" ]; then
+    echo ""
+    echo "The gateway address and API key are not in the Terraform outputs. Enter them, or leave empty to skip."
+    read -r -p "API Gateway host (terraform_backend output api_gateway_url): " INPUT_API_URL
+    API_URL="${INPUT_API_URL#https://}"; API_URL="${API_URL%/}"
+    read -r -s -p "API key (terraform_backend output api_key, not shown): " API_KEY
+    echo ""
+fi
+if ! [[ "$API_URL" =~ ^[A-Za-z0-9.-]*$ ]]; then echo -e "${YELLOW}Not a host name: the gateway address is left empty.${NC}"; API_URL=""; fi
+if ! [[ "$API_KEY" =~ ^[A-Za-z0-9_-]*$ ]]; then echo -e "${YELLOW}Not an API key: it is left empty.${NC}"; API_KEY=""; fi
+API_KEY_UID="$(./ui-setup.sh key-uid "$PROJECT_ID" terraform_backend/terraform.tfstate || true)"
+
 echo ""
 echo -e "${BLUE}Generating UI terraform.tfvars...${NC}"
 
@@ -922,6 +1002,15 @@ schema_repo_name       = "$SCHEMA_REPO_NAME"
 schema_repo_path       = "schemas"
 schema_repo_branch     = "main"
 allow_save_to_default_branch = $ALLOW_DIRECT_SAVE
+
+# Validator endpoint (terraform_backend outputs)
+validator_gateway_host = "$API_URL"
+validator_api_key      = "$API_KEY"
+validator_api_key_uid  = "$API_KEY_UID"
+
+# Access control ("off" or "enforced")
+access_control     = "$ACCESS_CONTROL"
+break_glass_admins = [$BREAK_GLASS_TF]
 EOF
 
 echo -e "${GREEN}✓ UI variables configured.${NC}"

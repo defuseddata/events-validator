@@ -6,8 +6,21 @@ resource "google_artifact_registry_repository" "streamlit_repo" {
   depends_on    = [google_project_service.required_services]
 }
 
+locals {
+  # A literal shared with the serverless NEG: referring to the service there would make a
+  # cycle (service -> IAP_AUDIENCE -> backend service -> NEG -> service).
+  ui_service_name = "event-validator-ui"
+
+  # The audience of the IAP token, which the UI verifies. It differs between the two IAP modes.
+  iap_audience = var.use_classic_load_balancer ? (
+    "/projects/${data.google_project.project.number}/global/backendServices/${google_compute_backend_service.streamlit_backend[0].generated_id}"
+    ) : (
+    "/projects/${data.google_project.project.number}/locations/${var.region}/services/${local.ui_service_name}"
+  )
+}
+
 resource "google_cloud_run_v2_service" "streamlit_ui" {
-  name     = "event-validator-ui"
+  name     = local.ui_service_name
   location = var.region
   provider = google-beta
   ingress      = var.use_classic_load_balancer ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
@@ -17,6 +30,7 @@ resource "google_cloud_run_v2_service" "streamlit_ui" {
     google_artifact_registry_repository.streamlit_repo,
     # The first revision must be able to read the secret when it starts.
     google_secret_manager_secret_iam_member.streamlit_github_token_accessor,
+    google_secret_manager_secret_iam_member.streamlit_validator_api_key_accessor,
   ]
 
   lifecycle {
@@ -24,6 +38,11 @@ resource "google_cloud_run_v2_service" "streamlit_ui" {
     # Instance limits are set in template.scaling; without this every plan wants to
     # drop the reported block. Never set manual_instance_count here: 0 disables the service.
     ignore_changes = [scaling]
+
+    precondition {
+      condition     = var.access_control != "enforced" || length(var.break_glass_admins) > 0
+      error_message = "access_control = \"enforced\" needs at least one address in break_glass_admins, or nobody could repair the access list."
+    }
   }
 
   template {
@@ -90,6 +109,50 @@ resource "google_cloud_run_v2_service" "streamlit_ui" {
         name  = "ALLOW_SAVE_TO_DEFAULT_BRANCH"
         value = var.allow_save_to_default_branch ? "true" : "false"
       }
+      # Validator endpoint, for the Admin page and the health check. Each is set only when configured.
+      dynamic "env" {
+        for_each = var.validator_gateway_host != "" ? [1] : []
+        content {
+          name  = "VALIDATOR_GATEWAY_HOST"
+          value = var.validator_gateway_host
+        }
+      }
+      # The key comes from Secret Manager (validator_api_key_secret.tf), pinned to one version.
+      dynamic "env" {
+        for_each = local.validator_api_key_enabled ? [1] : []
+        content {
+          name = "VALIDATOR_API_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.validator_api_key[0].secret_id
+              version = google_secret_manager_secret_version.validator_api_key[0].version
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = var.validator_api_key_uid != "" ? [1] : []
+        content {
+          name  = "VALIDATOR_API_KEY_UID"
+          value = var.validator_api_key_uid
+        }
+      }
+      # Access control. IAP_AUDIENCE is always set, so that turning enforcement on is one variable.
+      env {
+        name  = "ACCESS_CONTROL"
+        value = var.access_control
+      }
+      dynamic "env" {
+        for_each = length(var.break_glass_admins) > 0 ? [1] : []
+        content {
+          name  = "BREAK_GLASS_ADMINS"
+          value = join(",", var.break_glass_admins)
+        }
+      }
+      env {
+        name  = "IAP_AUDIENCE"
+        value = local.iap_audience
+      }
     }
   }
 }
@@ -109,7 +172,7 @@ resource "google_compute_region_network_endpoint_group" "streamlit_neg" {
   network_endpoint_type = "SERVERLESS"
   region                = var.region
   cloud_run {
-    service = google_cloud_run_v2_service.streamlit_ui.name
+    service = local.ui_service_name
   }
 }
 

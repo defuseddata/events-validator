@@ -83,13 +83,17 @@ case "$MODE" in
     ;;
   bucket)
     command -v gcloud >/dev/null 2>&1 || die "gcloud is required."
-    # Any .json object, in the bucket root (default workspace) or under a workspace prefix.
+    # Any .json object, in the bucket root (default workspace) or under a workspace prefix. `_access/`
+    # (the UI's access list and its history, created by install.sh) holds no schemas.
     if gcloud storage ls "gs://$TARGET/**.json" >"$TMP/ls" 2>"$TMP/err"; then
-      echo "The bucket $TARGET already holds schemas: the sample schemas are not added."
-      exit 3
+      if grep -v -F "gs://$TARGET/_access/" "$TMP/ls" | grep -q .; then
+        echo "The bucket $TARGET already holds schemas: the sample schemas are not added."
+        exit 3
+      fi
+    else
+      # `ls` fails both when nothing matches and for real errors: only the first means "empty".
+      grep -q "matched no objects" "$TMP/err" || die "Cannot list gs://$TARGET: $(head -c 200 "$TMP/err")"
     fi
-    # `ls` fails both when nothing matches and for real errors: only the first means "empty".
-    grep -q "matched no objects" "$TMP/err" || die "Cannot list gs://$TARGET: $(head -c 200 "$TMP/err")"
     # --no-clobber: never overwrite an object that already exists (a concurrent upload, say).
     gcloud storage cp --no-clobber "$SAMPLES"/schemas/*.json "gs://$TARGET/" >/dev/null 2>"$TMP/err" || die "Upload failed: $(head -c 200 "$TMP/err"). A retry would see the files already uploaded and do nothing, so first remove the partly uploaded .json files from gs://$TARGET, then run ./seed-samples.sh bucket $TARGET again."
     gcloud storage cp --no-clobber "$SAMPLES/repo.json" "gs://$TARGET/repo.json" >/dev/null 2>"$TMP/err" || die "Upload of repo.json failed: $(head -c 200 "$TMP/err")."

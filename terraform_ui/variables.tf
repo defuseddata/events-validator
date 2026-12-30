@@ -113,3 +113,49 @@ variable "ui_max_instances" {
   type        = number
   default     = 2
 }
+
+# --- Validator Endpoint (Admin page and health check) ---
+
+variable "validator_gateway_host" {
+  description = "Host name of the validator's API Gateway (terraform_backend output api_gateway_url). Empty: the UI shows no endpoint address and skips the endpoint check."
+  type        = string
+  default     = ""
+}
+
+variable "validator_api_key" {
+  description = "API key of the validator's API Gateway (terraform_backend output api_key), used by the UI's endpoint check. Stored in Secret Manager. Empty: the check is skipped."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "validator_api_key_uid" {
+  description = "uid of that API key in Google Cloud (not the key itself), for a console link to the key."
+  type        = string
+  default     = ""
+}
+
+# --- Access Control ---
+
+variable "access_control" {
+  description = "\"off\": everyone who passes IAP can use every workspace. \"enforced\": the UI applies the access lists and needs break_glass_admins."
+  type        = string
+  default     = "off"
+
+  validation {
+    condition     = contains(["off", "enforced"], var.access_control)
+    error_message = "access_control must be \"off\" or \"enforced\"."
+  }
+}
+
+variable "break_glass_admins" {
+  description = "Email addresses that are always admins in the UI, e.g. [\"admin@example.com\"] (no \"user:\" prefix). They also need to be in authorized_users."
+  type        = list(string)
+  default     = []
+
+  # The UI silently ignores entries it cannot use, so reject them here.
+  validation {
+    condition     = alltrue([for a in var.break_glass_admins : can(regex("^[^@:,/*\\s]+@[^@:,/*\\s.]+(\\.[^@:,/*\\s.]+)+$", a))])
+    error_message = "break_glass_admins takes complete email addresses only: no \"user:\" prefix, groups or \"*@domain\"."
+  }
+}

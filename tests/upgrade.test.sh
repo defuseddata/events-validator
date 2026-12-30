@@ -23,6 +23,7 @@ cat > "$T/fix/state.json" <<'EOF'
   {"mode": "managed", "type": "google_bigquery_table", "name": "event_validator_data_table",
    "instances": [{"attributes": {"dataset_id": "event_data_dataset", "table_id": "event_data_table"}}]},
   {"mode": "managed", "type": "google_cloudfunctions2_function", "name": "function", "instances": [{}]},
+  {"mode": "managed", "type": "google_apikeys_key", "name": "gateway_key", "instances": [{"attributes": {"display_name": "gateway-key-0a1b2c3d"}}]},
   {"mode": "managed", "type": "google_storage_bucket", "name": "eventvalidatorfunction_bucket",
    "instances": [{"attributes": {"name": "fn-source-bucket"}}]},
   {"mode": "managed", "type": "google_service_account", "name": "function_sa",
@@ -91,9 +92,16 @@ case "${args[0]}" in
   plan)
     for a in "${args[@]}"; do case "$a" in -out=*) touch "${a#-out=}" ;; esac; done
     [ -z "${STUB_PLAN_FAIL:-}" ] || { echo "plan broke" >&2; exit 1; }
+    case "$1" in *terraform_ui) [ -z "${STUB_UI_PLAN_FAIL:-}" ] || { echo "ui plan broke" >&2; exit 1; } ;; esac
     exit "${STUB_PLAN_RC:-2}" ;;
-  show) cat "$STUB_FIX/plan-${STUB_PLAN:-normal}.json" ;;
-  apply) [ -z "${STUB_APPLY_FAIL:-}" ] || { echo "apply broke" >&2; exit 1; } ;;
+  show) case "${args[2]}" in
+      */ui.tfplan) env | grep '^TF_VAR_' | sort > "$STUB_LOG.tfvar"; cat "$STUB_FIX/plan-${STUB_UI_PLAN:-ui}.json" ;;
+      *) cat "$STUB_FIX/plan-${STUB_PLAN:-normal}.json" ;;
+    esac ;;
+  apply) case "$*" in
+      *ui.tfplan) [ -z "${STUB_UI_APPLY_FAIL:-}" ] || { echo "ui apply broke" >&2; exit 1; } ;;
+      *) [ -z "${STUB_APPLY_FAIL:-}" ] || { echo "apply broke" >&2; exit 1; } ;;
+    esac ;;
   output)
     case "${args[2]}" in
       api_gateway_url) echo "gw.example.test" ;;
@@ -114,6 +122,12 @@ case "$*" in
     else
       [ -z "${STUB_ADC_MISSING:-}" ] && echo "ADC-TOKEN-222" || exit 1
     fi ;;
+  "services api-keys list "*) [ -n "${STUB_NO_KEY_UID:-}" ] || echo "11111111-2222-3333-4444-555555555555" ;;
+  "storage ls "*)
+    [ -z "${STUB_GCS_DENIED:-}" ] || { echo "ERROR: 403 denied" >&2; exit 1; }
+    [ -n "${STUB_ACCESS:-}" ] || { echo "ERROR: (gcloud.storage.ls) One or more URLs matched no objects." >&2; exit 1; } ;;
+  "storage cat "*) printf '%s' "$STUB_ACCESS" ;;
+  "storage cp "*) cp "$4" "$STUB_LOG.uploaded" ;;
   "projects describe "*) echo "${STUB_PROJECT_SEEN:-demo-project}" ;;
   "functions describe "*)
     [ -z "${STUB_FN_MISSING:-}" ] || exit 1
@@ -195,6 +209,17 @@ if [ "$*" = "api -i user" ]; then
   printf '\r\n{"login":"someone"}\n'
   exit 0
 fi
+case "$*" in
+  "api repos/team-a/event-schemas/contents/access.json?ref=main")
+    [ -z "${STUB_UI_TOKEN_EXPIRED:-}" ] || { echo "gh: Bad credentials (HTTP 401)" >&2; exit 1; }
+    [ -n "${STUB_ACCESS:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    printf '{"content":"%s"}' "$(printf '%s' "$STUB_ACCESS" | base64 | tr -d '\n')"; exit 0 ;;
+  "api repos/team-a/event-schemas/git/ref/heads/main") echo '{}'; exit 0 ;;
+  "api -X PUT repos/team-a/event-schemas/contents/access.json --input -")
+    cat > "$STUB_LOG.put"
+    [ -z "${STUB_PUT_FAIL:-}" ] || { echo "gh: protected branch (HTTP 409)" >&2; exit 1; }
+    echo '{}'; exit 0 ;;
+esac
 echo "fake gh: unexpected $*" >&2; exit 1
 EOF
 cat > "$T/bin/git" <<'EOF'
@@ -216,7 +241,7 @@ chmod +x "$T/bin/"*
 reset() {
   rm -rf "$T/root" "$T/log" "$T/log."*
   mkdir -p "$T/root/terraform_backend" "$T/root/terraform_ui"
-  cp "$REPO/upgrade.sh" "$T/root/upgrade.sh"
+  cp "$REPO/upgrade.sh" "$REPO/ui-setup.sh" "$T/root/"
   cat > "$T/root/terraform_backend/terraform.tfvars" <<'EOF'
 project_id          = "demo-project"
 location            = "europe-west1"
@@ -239,13 +264,15 @@ EOF
   unset STUB_TF_VERSION STUB_INIT_FAIL STUB_PLAN_FAIL STUB_PLAN_RC STUB_PLAN STUB_APPLY_FAIL STUB_CLI_EXPIRED \
         STUB_ADC_MISSING STUB_PROJECT_SEEN STUB_FN_MISSING STUB_FN_AFTER STUB_BQ_FAIL STUB_TABLE STUB_SNAP_FAIL \
         STUB_RUN_FAIL STUB_RUN_UI STUB_PERM_ERROR STUB_DENY STUB_GW_WS STUB_GW_OLD STUB_GH_EXPIRY STUB_NOT_GIT \
-        STUB_DIRTY STUB_TAG STUB_BRANCH STUB_WF_FAIL STUB_WF_CURRENT STUB_GW_FAIL_TIMES STUB_OPEN_PR STUB_PULLS_FAIL STDIN
+        STUB_DIRTY STUB_TAG STUB_BRANCH STUB_WF_FAIL STUB_WF_CURRENT STUB_GW_FAIL_TIMES STUB_OPEN_PR STUB_PULLS_FAIL STDIN \
+        STUB_UI_PLAN STUB_UI_APPLY_FAIL STUB_NO_KEY_UID STUB_GCS_DENIED STUB_ACCESS STUB_PUT_FAIL \
+        STUB_UI_PLAN_FAIL STUB_UI_TOKEN_EXPIRED
 }
 
 # run <args...>: output in $OUT, exit code in $RC, calls in $T/log.
 run() {
   # STUB_* settings given as `STUB_X=1 run ...` reach the fakes through the environment.
-  OUT="$(env -u GH_TOKEN -u GITHUB_TOKEN -u GOOGLE_APPLICATION_CREDENTIALS PATH="$T/bin:$PATH" STUB_LOG="$T/log" STUB_FIX="$T/fix" \
+  OUT="$(env -u GH_TOKEN -u GITHUB_TOKEN -u GOOGLE_APPLICATION_CREDENTIALS PATH="${RUN_PATH:-$T/bin:$PATH}" STUB_LOG="$T/log" STUB_FIX="$T/fix" \
     EV_GATEWAY_WAIT="${EV_GATEWAY_WAIT:-3}" EV_GATEWAY_INTERVAL=1 \
     "$T/root/upgrade.sh" "$@" < "${STDIN:-/dev/null}" 2>&1)"
   RC=$?
@@ -508,6 +535,155 @@ check "gateway answers after a while: success" '[ $RC -eq 0 ] && echo "$OUT" | g
 check "says it is waiting" 'echo "$OUT" | grep -q "waiting for the gateway"'
 reset; STUB_GW_FAIL_TIMES=100 EV_GATEWAY_WAIT=2 run --apply --yes
 check "never answers: fails after the wait, says it may still be spreading" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "may still be spreading the new configuration"'
+
+# --- step 8: the UI ------------------------------------------------------------------------------
+plan ui "google_cloud_run_v2_service.streamlit_ui:update" "google_secret_manager_secret.validator_api_key[0]:create" \
+  "google_secret_manager_secret_version.validator_api_key[0]:create,delete" "local_file.streamlit_env:delete,create" \
+  "google_artifact_registry_repository.streamlit_repo:no-op"
+plan ui-none "google_cloud_run_v2_service.streamlit_ui:no-op"
+plan ui-delete "google_cloud_run_v2_service.streamlit_ui:delete,create"
+plan ui-secret-delete "google_secret_manager_secret_version.github_token:delete"
+GOOD_ACCESS='{"version":1,"admins":["boss@example.com"],"workspaces":{}}'
+# An installation with a UI that can be upgraded from this directory.
+reset_ui() {
+  reset
+  cp "$T/fix/state-ui.json" "$T/root/terraform_ui/terraform.tfstate"
+  cat > "$T/root/terraform_ui/terraform.tfvars" <<'EOF'
+project_id          = "demo-project"
+schemas_bucket      = "demo-bucket"
+authorized_users    = ["user:boss@example.com"]
+streamlit_image_tag = "v2.0.0"
+github_token        = "ghp_FAKEGITHUBTOKEN1234567890"
+schema_repo_owner   = "team-a"
+schema_repo_name    = "event-schemas"
+schema_repo_branch  = "main"
+EOF
+}
+gcs_ui() { sed -i.bak '/schema_repo_name/d' "$T/root/terraform_backend/terraform.tfvars" "$T/root/terraform_ui/terraform.tfvars"; }
+uitfvars() { cat "$T/root/terraform_ui/terraform.tfvars"; }
+ui_applies() { called '^terraform -chdir=.*terraform_ui apply'; }
+no_ui_change() { [ "$(ui_applies)" -eq 0 ] && ! uitfvars | grep -q -E "access_control|validator_" && [ ! -e "$T/log.put" ] && [ ! -e "$T/log.uploaded" ]; }
+yes_no() { printf '%s\n' "$@" > "$T/answer"; }
+# The backend was upgraded, the UI was left alone and reported with this reason.
+ui_skipped() { [ "$(called "terraform_backend apply")" -eq 1 ] && no_ui_change \
+  && echo "$OUT" | grep -q "UI: update it separately.*$1" && echo "$OUT" | grep -q "warning: the UI is skipped"; }
+
+echo "step 8, dry run: the UI plan is shown, nothing is written"
+reset_ui; run --admin=boss@example.com
+check "exit 0" '[ $RC -eq 0 ]'
+check "UI plan shown" 'echo "$OUT" | grep -q "update  *google_cloud_run_v2_service.streamlit_ui"'
+check "says what would happen to access.json" 'echo "$OUT" | grep -q "access.json:        created with the admin boss@example.com"'
+check "says which keys would be added" 'echo "$OUT" | grep -q "add validator_gateway_host validator_api_key validator_api_key_uid access_control break_glass_admins"'
+check "dry run changes nothing" 'no_change && no_ui_change'
+check "the plan gets the new variables through the environment" 'grep -q "^TF_VAR_validator_gateway_host=gw.example.test$" "$T/log.tfvar" && grep -q "^TF_VAR_access_control=off$" "$T/log.tfvar" && grep -q "^TF_VAR_break_glass_admins=\[\"boss@example.com\"\]$" "$T/log.tfvar"'
+check "the API key is neither printed nor on a command line" '! echo "$OUT" | grep -q FAKE-API-KEY-999 && ! grep -q FAKE-API-KEY-999 "$T/log"'
+check "the key uid is looked up by the key name in the state, read-only" 'grep -q "^gcloud services api-keys list --project=demo-project --filter=displayName=gateway-key-0a1b2c3d " "$T/log" && [ "$(called "^gcloud services api-keys (create|update|delete)")" -eq 0 ]'
+
+echo "step 8, apply: access.json once, then the confirmed UI plan"
+reset_ui; run --apply --yes --admin=Boss@Example.com
+check "exit 0" '[ $RC -eq 0 ]'
+check "UI plan applied from the saved file" '[ "$(ui_applies)" -eq 1 ] && grep -q "terraform_ui apply .*ui.tfplan" "$T/log"'
+check "no full apply in terraform_backend" '! grep "terraform_backend apply" "$T/log" | grep -v -q upgrade.tfplan'
+check "UI after the backend" '[ "$(line_of "terraform_ui apply")" -gt "$(line_of "terraform_backend apply")" ]'
+check "tfvars gets the settings" 'uitfvars | grep -q "^validator_gateway_host = \"gw.example.test\"" && uitfvars | grep -q "^validator_api_key      = \"FAKE-API-KEY-999\"" && uitfvars | grep -q "^validator_api_key_uid  = \"11111111-" && uitfvars | grep -q "^access_control = \"off\"" && uitfvars | grep -q "^break_glass_admins = \[\"boss@example.com\"\]"'
+check "access control is never enforced" '! uitfvars | grep -q enforced'
+check "access.json created with the admin, lower case" 'jq -r .content "$T/log.put" | base64 -d | jq -e ".admins == [\"boss@example.com\"] and .version == 1" >/dev/null'
+check "commit on main, marked as the installer, no sha" 'jq -e ".branch == \"main\" and (.message | contains(\"Changed-by: installer\")) and (has(\"sha\") | not)" "$T/log.put" >/dev/null'
+check "the UI tfvars backup is from before the change" '! grep -q access_control "$T/root/backups/"*/terraform_ui-terraform.tfvars'
+check "says the image is not built" 'echo "$OUT" | grep -q "UI image: upgrade.sh does not build it"'
+
+echo "access.json that exists is never written"
+reset_ui; STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --admin=other@example.com
+check "exit 0, no write" '[ $RC -eq 0 ] && [ ! -e "$T/log.put" ] && echo "$OUT" | grep -q "access.json exists"'
+check "a warning that the admin is not in authorized_users" 'echo "$OUT" | grep -q "other@example.com is not listed"'
+reset_ui; STUB_ACCESS='{"broken' run --apply --yes --admin=boss@example.com
+check "a broken one is reported and left alone" '[ $RC -eq 0 ] && [ ! -e "$T/log.put" ] && echo "$OUT" | grep -q "not usable"'
+
+echo "GCS mode"
+reset_ui; gcs_ui; run --apply --yes --admin=boss@example.com
+check "created with generation 0" '[ $RC -eq 0 ] && grep -q "^gcloud storage cp --if-generation-match=0 .* gs://demo-bucket/_access/access.json$" "$T/log" && jq -e ".admins == [\"boss@example.com\"]" "$T/log.uploaded" >/dev/null'
+reset_ui; gcs_ui; STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --admin=boss@example.com
+check "existing object: no upload" '[ $RC -eq 0 ] && [ "$(called "^gcloud storage cp")" -eq 0 ]'
+reset_ui; gcs_ui; STUB_GCS_DENIED=1 run --apply --yes --admin=boss@example.com
+check "cannot tell whether it exists: UI skipped, backend upgraded" '[ $RC -eq 0 ] && ui_skipped "cannot check whether access.json exists"'
+
+echo "confirmation of step 8"
+reset_ui; yes_no y n; STDIN="$T/answer" run --apply --admin=boss@example.com
+check "UI declined: backend upgraded, access.json created" '[ $RC -eq 0 ] && [ "$(called "terraform_backend apply")" -eq 1 ] && [ -e "$T/log.put" ]'
+check "UI declined: no apply, tfvars unchanged" '[ "$(ui_applies)" -eq 0 ] && ! uitfvars | grep -q access_control && echo "$OUT" | grep -q "UI: not updated"'
+reset_ui; yes_no y y; STDIN="$T/answer" run --apply --admin=boss@example.com
+check "yes twice: applied" '[ $RC -eq 0 ] && [ "$(ui_applies)" -eq 1 ]'
+reset_ui; yes_no y; STDIN="$T/answer" run --apply --admin=boss@example.com
+check "no answer to the UI question means no" '[ $RC -eq 0 ] && [ "$(ui_applies)" -eq 0 ]'
+reset_ui; yes_no n; STDIN="$T/answer" run --apply --admin=boss@example.com
+check "first question declined: nothing at all" '[ $RC -eq 1 ] && no_change && no_ui_change'
+reset_ui; yes_no boss@example.com y y; STDIN="$T/answer" run --apply
+check "without --admin the first admin is asked" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "First admin email" && [ -e "$T/log.put" ] && uitfvars | grep -q "^break_glass_admins"'
+reset_ui; yes_no "not-an-email" y y; STDIN="$T/answer" run --apply
+check "a bad address stops before any change" '[ $RC -eq 1 ] && no_change && no_ui_change'
+reset_ui; run --apply --yes
+check "--yes without --admin: no access.json, says how" '[ $RC -eq 0 ] && [ ! -e "$T/log.put" ] && echo "$OUT" | grep -q -- "--admin=<email>" && ! uitfvars | grep -q break_glass'
+for bad in "user:boss@example.com" "*@example.com" "boss@localhost" "zażółć@example.com" ""; do
+  reset_ui; run --apply --yes "--admin=$bad"
+  check "--admin='$bad' rejected before anything is called" '[ $RC -eq 2 ] && [ ! -s "$T/log" ]'
+done
+
+echo "UI plan guard"
+for case in ui-delete ui-secret-delete; do
+  reset_ui; STUB_UI_PLAN=$case run --apply --yes --admin=boss@example.com
+  check "$case: blocked, nothing changed anywhere" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "NOT ALLOWED" && no_change && no_ui_change'
+done
+
+echo "image tag"
+reset_ui; run
+check "a pinned tag: no warning" '! echo "$OUT" | grep -q "streamlit_image_tag is"'
+reset_ui; sed -i.bak 's/"v2.0.0"/"latest"/' "$T/root/terraform_ui/terraform.tfvars"; run
+check "latest: warning" 'echo "$OUT" | grep -q "streamlit_image_tag is \"latest\""'
+reset_ui; sed -i.bak '/streamlit_image_tag/d' "$T/root/terraform_ui/terraform.tfvars"; run
+check "not set means latest: warning" 'echo "$OUT" | grep -q "streamlit_image_tag is \"latest\""'
+
+echo "existing settings and re-runs"
+reset_ui; printf 'access_control = "enforced"\nbreak_glass_admins = ["boss@example.com"]\nvalidator_gateway_host = "gw.example.test"\nvalidator_api_key = "OLD-KEY"\n' >> "$T/root/terraform_ui/terraform.tfvars"
+STUB_ACCESS="$GOOD_ACCESS" run --apply --yes --admin=other@example.com
+check "existing entries are not changed or duplicated" '[ $RC -eq 0 ] && [ "$(uitfvars | grep -c access_control)" -eq 1 ] && [ "$(uitfvars | grep -c break_glass)" -eq 1 ] && uitfvars | grep -q OLD-KEY'
+check "a different API key is reported without printing it" 'echo "$OUT" | grep -q "differs from the backend" && ! echo "$OUT" | grep -q -E "OLD-KEY|FAKE-API-KEY"'
+reset_ui; printf 'LOG_ACTUAL_VALUES_FLAG = true\n' >> "$T/root/terraform_backend/terraform.tfvars"
+printf 'access_control = "off"\nvalidator_gateway_host = "gw.example.test"\nvalidator_api_key = "FAKE-API-KEY-999"\nvalidator_api_key_uid = "u"\n' >> "$T/root/terraform_ui/terraform.tfvars"
+STUB_UI_PLAN=ui-none STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
+check "all current: nothing to upgrade, no apply" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "Nothing to upgrade" && [ "$(ui_applies)" -eq 0 ]'
+STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_ACCESS="$GOOD_ACCESS" run --apply --yes
+check "only the UI differs: only the UI is applied" '[ $RC -eq 0 ] && [ "$(ui_applies)" -eq 1 ] && [ "$(called "terraform_backend apply")" -eq 0 ]'
+
+echo "failures"
+reset_ui; STUB_UI_APPLY_FAIL=1 run --apply --yes --admin=boss@example.com
+check "UI apply fails: message and backups" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "terraform apply failed in terraform_ui" && echo "$OUT" | grep -q "Backups:"'
+reset_ui; STUB_PUT_FAIL=1 run --apply --yes --admin=boss@example.com
+check "access.json cannot be written (protected branch): UI still done, exit 1" '[ $RC -eq 1 ] && [ "$(ui_applies)" -eq 1 ] && echo "$OUT" | grep -q "through a pull request"'
+reset_ui; STUB_NO_KEY_UID=1 run --apply --yes
+check "no key uid: warning, the rest is added" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "uid of the API key was not found" && ! uitfvars | grep -q validator_api_key_uid'
+reset; cp "$T/fix/state-ui.json" "$T/root/terraform_ui/terraform.tfstate"; run --apply --yes --admin=boss@example.com
+check "UI state without tfvars: not touched" '[ $RC -eq 0 ] && [ "$(ui_applies)" -eq 0 ] && echo "$OUT" | grep -q "no terraform_ui/terraform.tfvars"'
+reset; run --apply --yes --admin=boss@example.com
+check "no UI: no access.json, no UI plan" '[ $RC -eq 0 ] && [ ! -e "$T/log.put" ] && [ "$(called "terraform_ui")" -eq 0 ]'
+
+echo "a problem in the UI part skips the UI, not the backend"
+# Backend without GitHub, UI with a repository: the UI's own token is the one that is used.
+reset_ui; sed -i.bak '/schema_repo_name/d' "$T/root/terraform_backend/terraform.tfvars"
+STUB_UI_TOKEN_EXPIRED=1 run --apply --yes --admin=boss@example.com
+check "expired UI token" '[ $RC -eq 0 ] && ui_skipped "cannot check whether access.json exists" && ! echo "$OUT" | grep -q ghp_'
+# A PATH with everything the script needs except gh.
+mkdir -p "$T/nogh"
+for tool in bash env dirname mktemp rm awk grep sed head tail tr cat cp mkdir chmod basename date sort ls jq base64 sleep wc stat; do
+  ln -sf "$(command -v $tool)" "$T/nogh/$tool"
+done
+for tool in terraform gcloud bq curl git; do ln -sf "$T/bin/$tool" "$T/nogh/$tool"; done
+reset_ui; sed -i.bak '/schema_repo_name/d' "$T/root/terraform_backend/terraform.tfvars"
+RUN_PATH="$T/nogh" run --apply --yes --admin=boss@example.com
+check "missing gh" '[ $RC -eq 0 ] && ui_skipped "gh is required"'
+reset_ui; STUB_UI_PLAN_FAIL=1 run --apply --yes --admin=boss@example.com
+check "failing UI plan" '[ $RC -eq 0 ] && ui_skipped "terraform plan failed in terraform_ui"'
+reset_ui; STUB_UI_PLAN_FAIL=1 run
+check "failing UI plan, dry run: exit 0, nothing changed" '[ $RC -eq 0 ] && no_change && no_ui_change && echo "$OUT" | grep -q "UI:  *not updated: terraform plan failed"'
 
 echo "bad input"
 reset; run --nonsense

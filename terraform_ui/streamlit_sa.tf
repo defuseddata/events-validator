@@ -36,8 +36,17 @@ SCHEMA_REPO_NAME=${var.schema_repo_name}
 SCHEMA_REPO_PATH=${var.schema_repo_path}
 SCHEMA_REPO_DEFAULT_BRANCH=${var.schema_repo_branch}
 ALLOW_SAVE_TO_DEFAULT_BRANCH=${var.allow_save_to_default_branch}
+%{if var.validator_gateway_host != ""~}
+VALIDATOR_GATEWAY_HOST=${var.validator_gateway_host}
+%{endif~}
+%{if local.validator_api_key_enabled~}
+VALIDATOR_API_KEY=${var.validator_api_key}
+%{endif~}
+%{if var.validator_api_key_uid != ""~}
+VALIDATOR_API_KEY_UID=${var.validator_api_key_uid}
+%{endif~}
 EOT
   filename = "${path.module}/../streamlit_ev/.env"
-  # Holds GITHUB_TOKEN: owner-only (the default is 0777).
+  # Holds GITHUB_TOKEN and VALIDATOR_API_KEY: owner-only (the default is 0777).
   file_permission = "0600"
 }

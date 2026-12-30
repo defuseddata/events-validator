@@ -63,7 +63,9 @@ echo "gcloud $*" >> "$STUB_CALLS"
 case "$1 $2" in
   "storage ls")
     case "${STUB_LS:-none}" in
-      found) echo "gs://b/x.json" ;;
+      found) echo "gs://my-bucket/x.json" ;;
+      access) printf '%s\n' gs://my-bucket/_access/access.json gs://my-bucket/_access/history/20261229-101500.json ;;
+      mixed) printf '%s\n' gs://my-bucket/_access/access.json gs://my-bucket/team-a/x.json ;;
       none)  echo "ERROR: (gcloud.storage.ls) One or more URLs matched no objects." >&2; exit 1 ;;
       *)     echo "ERROR: (gcloud.storage.ls) HTTPError 403: forbidden" >&2; exit 1 ;;
     esac ;;
@@ -135,6 +137,12 @@ check "uploads schemas and repo.json with --no-clobber" 'grep -q "storage cp --n
 echo "bucket: a bucket that has schemas is left alone"
 fresh; STUB_LS=found run bucket my-bucket
 check "exits 3 and uploads nothing" '[ $RC -eq 3 ] && ! grep -q "storage cp" "$CASE/calls"'
+
+echo "bucket: the access list and its history are not schemas"
+fresh; STUB_LS=access run bucket my-bucket
+check "only _access/: the samples are copied" '[ $RC -eq 0 ] && grep -q "storage cp --no-clobber .*/repo.json gs://my-bucket/repo.json" "$CASE/calls"'
+fresh; STUB_LS=mixed run bucket my-bucket
+check "_access/ and a workspace schema: exits 3 and uploads nothing" '[ $RC -eq 3 ] && ! grep -q "storage cp" "$CASE/calls"'
 
 echo "bucket: a listing error is not read as an empty bucket"
 fresh; STUB_LS=error run bucket my-bucket
