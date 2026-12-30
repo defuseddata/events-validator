@@ -6,6 +6,8 @@ on:
       - main
     paths:
       - 'schemas/**'
+      # A direct commit of the access lists gets the access check too (a warning there, see below).
+      - 'access.json'
   pull_request:
     branches:
       - main
@@ -106,14 +108,68 @@ jobs:
           sys.exit(1 if errors else 0)
           PY
 
+      - name: Flag files in nested folders
+        run: |
+          # Only schemas/*.json and schemas/<workspace>/*.json are synced and read by the validator.
+          # Deeper folders (an archive, say) are allowed in the repository, but their files never reach
+          # the bucket: say so on every run, so nobody expects them to work. A warning, not a failure:
+          # failing would also block the sync of the valid changes in the same push.
+          # Workflow command escaping: % CR LF everywhere, plus : and , inside a property.
+          esc_msg()  { local s="${1//%/%25}"; s="${s//$'\r'/%0D}"; printf '%s' "${s//$'\n'/%0A}"; }
+          esc_prop() { local s; s="$(esc_msg "$1")"; s="${s//:/%3A}"; printf '%s' "${s//,/%2C}"; }
+          while IFS= read -r file; do
+            echo "::warning file=$(esc_prop "$file")::$(esc_msg "$file") is NOT synced and the validator never reads it: schemas live in ${{ env.SCHEMA_PATH }}/ (default workspace) or ${{ env.SCHEMA_PATH }}/<workspace>/ only."
+          done < <(find ${{ env.SCHEMA_PATH }} -mindepth 3 -name '*.json' -type f | sort)
+
+      - name: Validate JSON syntax
+        run: |
+          echo "Validating JSON syntax..."
+          shopt -s nullglob
+          for file in ${{ env.SCHEMA_PATH }}/*.json ${{ env.SCHEMA_PATH }}/*/*.json; do
+            if [ -f "$file" ]; then
+              echo "Checking: $file"
+              python3 -c "import json; json.load(open('$file'))" || exit 1
+            fi
+          done
+          echo "All JSON files are syntactically valid!"
+
+      - name: Check for required fields
+        run: |
+          echo "Checking required fields in schemas..."
+          shopt -s nullglob
+          for file in ${{ env.SCHEMA_PATH }}/*.json ${{ env.SCHEMA_PATH }}/*/*.json; do
+            if [ -f "$file" ] && [ "$(basename $file)" != "repo.json" ]; then
+              # Check for event_name field
+              if ! python3 -c "import json; d=json.load(open('$file')); assert 'event_name' in d, 'Missing event_name'" 2>/dev/null; then
+                echo "Warning: $file might be missing event_name field"
+              fi
+            fi
+          done
+          echo "Schema field checks completed!"
+
+  check-access:
+    # Its own job: a broken access list must not hold up the schema sync on main.
+    name: Check access lists
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
       - name: Check access.json
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           # The UI's access lists, at the repository root (never synced). With access control on, a
           # broken file locks everybody but the break-glass admins out of the UI. The rules are those of
           # the UI (streamlit_ev/app/helpers/access_model.py); a test there runs both on the same cases.
+          # A pull request with a broken file fails here, so it cannot be merged. On main (a direct
+          # commit) the file is already live: the problems are warnings, and the schema sync, which
+          # does not depend on this job, goes on.
           [ -f access.json ] || { echo "No access.json: access lists are not set up."; exit 0; }
           python3 - <<'PY'
-          import json, re, sys, unicodedata
+          import json, os, re, sys, unicodedata
+          STRICT = os.environ.get("EVENT_NAME", "pull_request") == "pull_request"
+          LEVEL = "error" if STRICT else "warning"
           ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
           MAX_BYTES, MAX_EMAIL = 200_000, 254
           PUBLIC_DOMAINS = {"gmail.com", "googlemail.com"}
@@ -124,8 +180,8 @@ jobs:
               print(f"::{kind} file=access.json::{msg}")
 
           def stop(msg):
-              command("error", msg)
-              sys.exit(1)
+              command(LEVEL, msg)
+              sys.exit(1 if STRICT else 0)
 
           def shown(value):
               text = ascii(value)
@@ -226,10 +282,12 @@ jobs:
               else:
                   check_entries(value["members"], f"workspace {ws}")
           for msg in errors[:20]:
-              command("error", msg)
+              command(LEVEL, msg)
           if errors:
               print(f"access.json: {len(errors)} problem(s)")
-              sys.exit(1)
+              if not STRICT:
+                  print("The file is live on main: fix it in a pull request.")
+              sys.exit(1 if STRICT else 0)
 
           # A list for a workspace that does not exist is only worth a warning.
           known = {"default"}
@@ -242,45 +300,6 @@ jobs:
               command("warning", f"workspace {ws} is not listed in workspaces.json")
           print(f"access.json: {len(workspaces)} workspace list(s), 0 problem(s)")
           PY
-
-      - name: Flag files in nested folders
-        run: |
-          # Only schemas/*.json and schemas/<workspace>/*.json are synced and read by the validator.
-          # Deeper folders (an archive, say) are allowed in the repository, but their files never reach
-          # the bucket: say so on every run, so nobody expects them to work. A warning, not a failure:
-          # failing would also block the sync of the valid changes in the same push.
-          # Workflow command escaping: % CR LF everywhere, plus : and , inside a property.
-          esc_msg()  { local s="${1//%/%25}"; s="${s//$'\r'/%0D}"; printf '%s' "${s//$'\n'/%0A}"; }
-          esc_prop() { local s; s="$(esc_msg "$1")"; s="${s//:/%3A}"; printf '%s' "${s//,/%2C}"; }
-          while IFS= read -r file; do
-            echo "::warning file=$(esc_prop "$file")::$(esc_msg "$file") is NOT synced and the validator never reads it: schemas live in ${{ env.SCHEMA_PATH }}/ (default workspace) or ${{ env.SCHEMA_PATH }}/<workspace>/ only."
-          done < <(find ${{ env.SCHEMA_PATH }} -mindepth 3 -name '*.json' -type f | sort)
-
-      - name: Validate JSON syntax
-        run: |
-          echo "Validating JSON syntax..."
-          shopt -s nullglob
-          for file in ${{ env.SCHEMA_PATH }}/*.json ${{ env.SCHEMA_PATH }}/*/*.json; do
-            if [ -f "$file" ]; then
-              echo "Checking: $file"
-              python3 -c "import json; json.load(open('$file'))" || exit 1
-            fi
-          done
-          echo "All JSON files are syntactically valid!"
-
-      - name: Check for required fields
-        run: |
-          echo "Checking required fields in schemas..."
-          shopt -s nullglob
-          for file in ${{ env.SCHEMA_PATH }}/*.json ${{ env.SCHEMA_PATH }}/*/*.json; do
-            if [ -f "$file" ] && [ "$(basename $file)" != "repo.json" ]; then
-              # Check for event_name field
-              if ! python3 -c "import json; d=json.load(open('$file')); assert 'event_name' in d, 'Missing event_name'" 2>/dev/null; then
-                echo "Warning: $file might be missing event_name field"
-              fi
-            fi
-          done
-          echo "Schema field checks completed!"
 
   detect-changes:
     name: Detect Changed Files
@@ -466,7 +485,7 @@ jobs:
 
   notify-on-pr:
     name: PR Validation Summary
-    needs: [validate, detect-changes]
+    needs: [validate, check-access, detect-changes]
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:

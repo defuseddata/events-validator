@@ -232,11 +232,11 @@ check "duplicate reported" 'echo "$OUT" | grep -q "entry 4: workspace id a is li
 check "non-object reported" 'echo "$OUT" | grep -q "entry 5 is not an object"'
 check "empty name reported" 'echo "$OUT" | grep -q "entry 6: the name must be non-empty text"'
 
-# --- "Check access.json" (validate job) ------------------------------------------------------------
+# --- "Check access.json" (check-access job) --------------------------------------------------------
 # The full rule set is compared with the UI's parser in streamlit_ev/tests/test_ci_access_parity.py.
 ruby -ryaml -e '
   wf = YAML.load_file(ARGV[0])
-  step = wf["jobs"]["validate"]["steps"].find { |s| s["name"] == "Check access.json" }
+  step = wf["jobs"]["check-access"]["steps"].find { |s| s["name"] == "Check access.json" }
   abort "step not found" unless step
   print step["run"]
 ' "$TEMPLATE" > "$T/access-step.sh" || exit 1
@@ -245,7 +245,7 @@ run_access() {
   local dir; dir="$(mktemp -d "$T/access.XXXXXX")"
   [ "$1" = "-" ] || printf '%s' "$1" > "$dir/access.json"
   [ -z "${2:-}" ] || printf '%s' "$2" > "$dir/workspaces.json"
-  OUT="$(cd "$dir" && bash -eo pipefail "$T/access-step.sh" 2>&1)"; RC=$?
+  OUT="$(cd "$dir" && EVENT_NAME="${EVENT_NAME:-pull_request}" bash -eo pipefail "$T/access-step.sh" 2>&1)"; RC=$?
 }
 
 echo "an access change request (access.json only) triggers the checks on pull requests"
@@ -278,6 +278,20 @@ run_access '{"version": 1, "admins": ["a@example.com"], "admins": ["b@example.co
 check "duplicate key" '[ $RC -ne 0 ] && echo "$OUT" | grep -q "appears twice"'
 run_access '{"version": 1, "admins": ["a\n::warning::x"], "workspaces": {}}'
 check "an entry cannot start another workflow command" '[ $RC -ne 0 ] && ! echo "$OUT" | grep -q "^::warning"'
+
+echo "access.json on main (push): problems are warnings, the job passes"
+EVENT_NAME=push run_access '{"version": 1,'
+check "broken JSON is a warning on push" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "::warning file=access.json::not valid JSON" && ! echo "$OUT" | grep -q "::error"'
+EVENT_NAME=push run_access '{"version": 1, "admins": [], "workspaces": {"Demo": {"members": []}}}'
+check "rule problems are warnings on push, with a hint" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "::warning file=access.json::.*admins" && echo "$OUT" | grep -q "fix it in a pull request" && ! echo "$OUT" | grep -q "::error"'
+
+echo "the access check is its own job: the schema sync does not wait for it"
+check "own job named Check access lists" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit(wf[\"jobs\"][\"check-access\"][\"name\"] == \"Check access lists\")' \"$TEMPLATE\""
+check "not in the validate job" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit(wf[\"jobs\"][\"validate\"][\"steps\"].none? { |s| s[\"name\"] == \"Check access.json\" })' \"$TEMPLATE\""
+check "sync does not need it" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit(!Array(wf[\"jobs\"][\"sync-to-gcs\"][\"needs\"]).include?(\"check-access\"))' \"$TEMPLATE\""
+check "the PR summary waits for it" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit(Array(wf[\"jobs\"][\"notify-on-pr\"][\"needs\"]).include?(\"check-access\"))' \"$TEMPLATE\""
+check "the event decides the level" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); s = wf[\"jobs\"][\"check-access\"][\"steps\"].find { |x| x[\"name\"] == \"Check access.json\" }; exit(s[\"env\"][\"EVENT_NAME\"] == \"\${{ github.event_name }}\")' \"$TEMPLATE\""
+check "a direct commit of access.json runs the workflow" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit((wf[true] || wf[\"on\"])[\"push\"][\"paths\"].include?(\"access.json\"))' \"$TEMPLATE\""
 
 echo
 echo "passed: $PASS, failed: $FAIL"
