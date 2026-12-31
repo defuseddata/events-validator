@@ -15,7 +15,7 @@ paths:
       x-google-backend:
         address: ${run_uri}
       security:
-        - api_key: [${api_key}]
+        - api_key: []
       parameters:
         - in: body
           name: payload
@@ -36,7 +36,7 @@ paths:
         # The validator reads the workspace from req.path, so the full path must reach it.
         path_translation: APPEND_PATH_TO_ADDRESS
       security:
-        - api_key: [${api_key}]
+        - api_key: []
       parameters:
         - in: path
           name: workspace

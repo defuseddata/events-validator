@@ -66,7 +66,6 @@ locals {
     region        = var.region
     project       = var.project_id
     function_name = google_cloudfunctions2_function.function.name
-    api_key       = google_apikeys_key.gateway_key.key_string
     run_uri  = google_cloudfunctions2_function.function.service_config[0].uri
     service_account_email = google_service_account.function_sa.email
   })
