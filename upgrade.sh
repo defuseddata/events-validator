@@ -308,11 +308,15 @@ FN_SA="$(jq -r '[.resources[]? | select(.type == "google_service_account" and .n
 [ -n "$FN_SA" ] || die "Cannot read the function's service account from the Terraform state."
 SCHEMA_BUCKET="$(jq -r '[.resources[]? | select(.type == "google_storage_bucket" and .name == "eventvalidator_schemas_bucket") | .instances[0].attributes.name][0] // empty' "$STATE")"
 [ -n "$SCHEMA_BUCKET" ] || die "Cannot read the schema bucket from the Terraform state."
-missing_permissions() { # <token> <project|table|bucket|schemas|sa> <permission...>; prints the ones not granted
+missing_permissions() { # <token> <project|ui-project|table|bucket|schemas|sa> <permission...>; prints the ones not granted
   local token="$1" scope="$2"; shift 2
   local url p bucket="$FN_BUCKET"
   case "$scope" in
     project) url="https://cloudresourcemanager.googleapis.com/v1/projects/$PROJECT:testIamPermissions" ;;
+    # The UI's own project (project_id in terraform_ui), which may differ from the backend's.
+    ui-project) url="https://cloudresourcemanager.googleapis.com/v1/projects/$UI_PROJECT:testIamPermissions" ;;
+    # One existing secret of the UI ($SECRET_ID): roles granted on the secret alone are seen only here.
+    secret) url="https://secretmanager.googleapis.com/v1/projects/$UI_PROJECT/secrets/$SECRET_ID:testIamPermissions" ;;
     table)   url="https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT/datasets/$DATASET/tables/$TABLE:testIamPermissions" ;;
     # "Act as" the function's service account is often granted on that account only.
     sa)      url="https://iam.googleapis.com/v1/projects/$PROJECT/serviceAccounts/$FN_SA:testIamPermissions" ;;
@@ -471,14 +475,24 @@ UI_TAG=""; UI_IMAGE=""; UI_PROJECT=""; UI_REGION=""
 NEED_BUILD=0
 : > "$TMP/ui-lines"
 : > "$TMP/ui-changed-lines"
+: > "$TMP/ui-fill.tfvars"
 
 ui_tfvar() { awk -F'"' -v k="$1" '$0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print $2; exit }' "$UI_TFVARS"; }
-has_ui_tfvar() { grep -q -E "^[[:space:]]*$1[[:space:]]*=" "$UI_TFVARS"; }
+has_ui_line() { grep -q -E "^[[:space:]]*$1[[:space:]]*=" "$UI_TFVARS"; }
+# Set to something: install.sh writes `key = ""` for what it could not find out, which is missing too.
+has_ui_tfvar() { has_ui_line "$1" && ! grep -q -E "^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\"[[:space:]]*((#|//).*)?$" "$UI_TFVARS"; }
 # Remembers a missing setting: the line for the tfvars file and, for the plan, TF_VAR_<key>
-# (the environment, so that the API key is never on a command line).
+# (the environment, so that the API key is never on a command line). An empty line in the file is
+# replaced, not repeated; the file beats the environment, so the plan also gets it in a var file.
 ui_setting() { # <key> <value> <line for the tfvars file>
-  UI_KEYS="$UI_KEYS $1"
-  printf '%s\n' "$3" >> "$TMP/ui-lines"
+  if has_ui_line "$1"; then
+    UI_CHANGED_KEYS="$UI_CHANGED_KEYS $1"
+    printf '%s\t%s\n' "$1" "$3" >> "$TMP/ui-changed-lines"
+    printf '%s\n' "$3" >> "$TMP/ui-fill.tfvars"
+  else
+    UI_KEYS="$UI_KEYS $1"
+    printf '%s\n' "$3" >> "$TMP/ui-lines"
+  fi
   export "TF_VAR_$1=$2"
 }
 # A setting that must have this value. The tfvars file wins over the environment, so a changed
@@ -536,7 +550,7 @@ image_checks() {
   api="$(gcloud services list --enabled --project="$UI_PROJECT" --filter=config.name=cloudbuild.googleapis.com --format='value(config.name)' 2>"$TMP/err")" \
     || ui_fail "cannot check whether the Cloud Build API is enabled: $(head -c 200 "$TMP/err")"
   [ "$api" = "cloudbuild.googleapis.com" ] || ui_fail "the Cloud Build API (cloudbuild.googleapis.com) is not enabled in $UI_PROJECT"
-  missing="$(missing_permissions "$CLI_TOKEN" project cloudbuild.builds.create)" \
+  missing="$(missing_permissions "$CLI_TOKEN" ui-project cloudbuild.builds.create)" \
     || ui_fail "cannot check whether the gcloud account may run Cloud Build"
   [ -z "$(echo $missing)" ] || ui_fail "the gcloud account lacks $(echo $missing) (Cloud Build)"
   okay "UI image $UI_TAG can be built with Cloud Build"
@@ -564,7 +578,7 @@ ui_checks() {
     who="Application Default Credentials"
   fi
   [ -n "$token" ] || ui_fail "no token from the UI's Terraform credentials ($who)"
-  missing="$(missing_permissions "$token" project run.services.update)" \
+  missing="$(missing_permissions "$token" ui-project run.services.update)" \
     || ui_fail "cannot check the permissions of the UI's Terraform credentials ($who)"
   [ -z "$(echo $missing)" ] || ui_fail "the UI's Terraform credentials ($who) lack $(echo $missing)"
   # Where the UI reads access.json from: its own settings.
@@ -666,6 +680,7 @@ ui_checks() {
   ui_value streamlit_image_tag "$UI_TAG"
   local vars=(-var "streamlit_image_tag=$UI_TAG")
   [ "$ENABLE_AC" -eq 0 ] || vars+=(-var "access_control=enforced")
+  [ ! -s "$TMP/ui-fill.tfvars" ] || vars+=(-var-file="$TMP/ui-fill.tfvars")
 
   terraform -chdir="$UI_DIR" init -input=false -no-color > "$TMP/ui-init.log" 2>&1 \
     || { tail -20 "$TMP/ui-init.log" >&2; ui_fail "terraform init failed in terraform_ui"; }
@@ -701,6 +716,51 @@ ui_checks() {
     echo "Nothing was changed. Look at the plan by hand (terraform -chdir=terraform_ui plan) before applying it." >&2
     echo "To upgrade only the backend now, run again with --skip-ui." >&2
     exit 1
+  fi
+  # The Secret Manager permissions for what this plan does there (GitHub token and API key copies):
+  # a missing one would otherwise fail the UI apply after the backend was already upgraded.
+  local secret_perms
+  secret_perms="$(awk -F'\t' '
+    $1 ~ /^google_secret_manager_secret\./ && $2 ~ /create/ { print "secretmanager.secrets.create" }
+    $1 ~ /^google_secret_manager_secret\./ && $2 ~ /update/ { print "secretmanager.secrets.update" }
+    $1 ~ /^google_secret_manager_secret_version\./ && $2 ~ /create/ { print "secretmanager.versions.add" }
+    $1 ~ /^google_secret_manager_secret_version\./ && $2 ~ /delete/ { print "secretmanager.versions.destroy" }
+    $1 ~ /^google_secret_manager_secret_iam_member\./ && $2 ~ /create/ { print "secretmanager.secrets.setIamPolicy"; print "secretmanager.secrets.getIamPolicy" }
+  ' "$TMP/ui-changes.tsv" | sort -u)"
+  if [ -n "$secret_perms" ]; then
+    # shellcheck disable=SC2086
+    missing="$(missing_permissions "$token" ui-project $secret_perms)" \
+      || ui_fail "cannot check the Secret Manager permissions of the UI's Terraform credentials ($who)"
+    # A role granted on an existing secret itself is invisible to the project test. For each still
+    # missing permission, every secret whose change needs it must grant it; a secret this plan
+    # creates has no grants yet, so it needs the project grant (pairs: permission, secret id or "").
+    local still="" perm pairs need sid ok
+    pairs="$(jq -r '.resource_changes[]? | select((.type // "") | startswith("google_secret_manager_secret"))
+      | select((.change.actions // []) != ["no-op"])
+      | ((.change.before // {}) | (.secret_id // ((.secret // "") | split("/") | last))) as $sid
+      | (.change.actions | join(",")) as $a
+      | if .type == "google_secret_manager_secret" then
+          (if ($a | test("create")) then "secretmanager.secrets.create\t" else empty end),
+          (if ($a | test("update")) then "secretmanager.secrets.update\t\($sid)" else empty end)
+        elif .type == "google_secret_manager_secret_version" then
+          (if ($a | test("create")) then "secretmanager.versions.add\t\($sid)" else empty end),
+          (if ($a | test("delete")) then "secretmanager.versions.destroy\t\($sid)" else empty end)
+        elif .type == "google_secret_manager_secret_iam_member" then
+          (if ($a | test("create")) then "secretmanager.secrets.setIamPolicy\t\($sid)", "secretmanager.secrets.getIamPolicy\t\($sid)" else empty end)
+        else empty end' "$TMP/ui-plan.json" 2>/dev/null | sort -u || true)"
+    for perm in $missing; do
+      need="$(printf '%s\n' "$pairs" | awk -F'\t' -v p="$perm" '$1 == p { print ($2 == "" ? "-" : $2) }' | sort -u)"
+      ok=0
+      if [ "$perm" != "secretmanager.secrets.create" ] && [ -n "$need" ] && ! printf '%s\n' "$need" | grep -qx -- '-'; then
+        ok=1
+        for sid in $need; do
+          SECRET_ID="$sid"
+          [ -z "$(missing_permissions "$token" secret "$perm" 2>/dev/null || echo "$perm")" ] || { ok=0; break; }
+        done
+      fi
+      [ "$ok" -eq 1 ] || still="$still $perm"
+    done
+    [ -z "$(echo $still)" ] || ui_fail "the UI's Terraform credentials ($who) lack$still"
   fi
   echo
 }
@@ -769,6 +829,14 @@ rotate_backups() {
       done
 }
 
+# The new workflow uploads only what a push changes, and merging it changes no schema: folders
+# already in the repository need one full sync. Nothing to say when only the README differs.
+force_sync_hint() {
+  grep -q -E 'sync-to-gcs\.yml +(differs|missing)' "$TMP/workflows.txt" 2>/dev/null || return 0
+  echo "After merging it, run a full sync once, or workspace folders already in the repository stay out of the bucket:"
+  echo "  gh workflow run \"Sync Schemas to GCS\" -R $REPO -f force_sync=true"
+}
+
 # ---------------------------------------------------------------------------------------------
 # 3. Summary and confirmation.
 # ---------------------------------------------------------------------------------------------
@@ -823,7 +891,10 @@ fi
 
 if [ "$NEED_BACKEND" -eq 0 ] && [ "$NEED_UI" -eq 0 ] && [ "$NEED_ACCESS" -eq 0 ]; then
   echo "Nothing to upgrade."
-  [ -n "$WORKFLOWS_PR" ] && echo "Still to do: merge the workflow pull request, otherwise workspace folders do not reach the bucket: $WORKFLOWS_PR"
+  if [ -n "$WORKFLOWS_PR" ]; then
+    echo "Still to do: merge the workflow pull request, otherwise workspace folders do not reach the bucket: $WORKFLOWS_PR"
+    force_sync_hint
+  fi
   echo
   # The final check runs here too: a re-run after a failed final check must check again instead of
   # reporting success. Safe in a dry run: the deployed validator is the current one (no Terraform
@@ -988,7 +1059,8 @@ if [ "$NEED_UI" -eq 1 ]; then
     if [ -n "$UI_CHANGED_KEYS" ]; then
       # Replaced in place (cat keeps the file's permissions).
       while IFS="$(printf '\t')" read -r key line; do
-        awk -v k="$key" -v l="$line" '!done && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print l; done = 1; next } { print }' \
+        # The line comes through the environment: it may hold the API key, and -v is a command line.
+        NEW_LINE="$line" awk -v k="$key" '!done && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print ENVIRON["NEW_LINE"]; done = 1; next } { print }' \
           "$UI_TFVARS" > "$TMP/ui-tfvars"
         cat "$TMP/ui-tfvars" > "$UI_TFVARS"
       done < "$TMP/ui-changed-lines"
@@ -1008,7 +1080,10 @@ if [ "$ACCESS_FAILED" -eq 1 ]; then
 fi
 echo "Upgrade done."
 echo "Backups: backups/$STAMP/$( [ -n "$SNAPSHOT_REF" ] && echo " and snapshot $SNAPSHOT_REF (7 days)")."
-[ -n "$PR_LINE" ] && echo "Merge the workflow pull request, otherwise workspace folders do not reach the bucket. $PR_LINE"
+if [ -n "$PR_LINE$WORKFLOWS_PR" ]; then
+  echo "Merge the workflow pull request, otherwise workspace folders do not reach the bucket. ${PR_LINE:-$WORKFLOWS_PR}"
+  force_sync_hint
+fi
 if [ "$UI_DECLINED" -eq 1 ]; then echo "UI: not updated. Run ./upgrade.sh --apply again when you are ready."; fi
 [ "$SKIP_UI" -eq 0 ] || echo "$UI_LATER"
 exit 0

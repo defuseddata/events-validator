@@ -133,6 +133,13 @@ check "exit 0" '[ $RC -eq 0 ]'
 check "the PR targets that branch" '[ "$(bodies POST pulls ".base")" = "develop" ]'
 check "the branch is cut from it" 'grep -q "heads/develop" "$T/log"'
 
+echo "a new sync workflow: the pull request asks for a full sync after the merge"
+reset; printf 'sync: old\n' > "$T/remote/sync-to-gcs.yml"
+run --apply --yes
+check "the body gives the exact command" 'bodies POST pulls ".body" | grep -q -F "gh workflow run \"Sync Schemas to GCS\" -R o/r -f force_sync=true"'
+check "the command matches the template (name and input)" 'grep -q -x "name: Sync Schemas to GCS" "$ROOT/terraform_backend/templates/sync-to-gcs.yml" && grep -q -E "^      force_sync:" "$ROOT/terraform_backend/templates/sync-to-gcs.yml"'
+check "nothing is dispatched by the script" '! grep -q -E "^CALL .*(workflow run|dispatches)" "$T/log"'
+
 echo "differs with --apply --yes: update carries the existing sha"
 reset; printf 'sync: old\n' > "$T/remote/sync-to-gcs.yml"
 run --apply --yes
@@ -223,6 +230,7 @@ run --apply --yes
 check "exit 0" '[ $RC -eq 0 ]'
 check "only the README is written, without a sha" '[ "$(grep -c "^BODY PUT " "$T/log")" -eq 1 ] && [ "$(bodies PUT contents/README.md ".sha // \"none\"")" = "none" ]'
 check "the title names the README" 'bodies POST pulls ".title" | grep -q "README"'
+check "no full sync asked for a README" '! bodies POST pulls ".body" | grep -q "force_sync"'
 
 echo "a README replaced by the owners is left alone"
 reset; cp "$T/templates/sync-to-gcs.yml" "$T/remote/"; printf '# Our team schemas\n' > "$T/remote/README.md"

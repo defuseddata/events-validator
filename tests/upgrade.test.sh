@@ -106,7 +106,7 @@ case "${args[0]}" in
   version) echo "{\"terraform_version\":\"${STUB_TF_VERSION:-1.13.4}\"}" ;;
   init) [ -z "${STUB_INIT_FAIL:-}" ] || { echo "init broke" >&2; exit 1; } ;;
   plan)
-    for a in "${args[@]}"; do case "$a" in -out=*) touch "${a#-out=}" ;; esac; done
+    for a in "${args[@]}"; do case "$a" in -out=*) touch "${a#-out=}" ;; -var-file=*) cp "${a#-var-file=}" "$STUB_LOG.varfile" ;; esac; done
     [ -z "${STUB_PLAN_FAIL:-}" ] || { echo "plan broke" >&2; exit 1; }
     case "$1" in *terraform_ui) [ -z "${STUB_UI_PLAN_FAIL:-}" ] || { echo "ui plan broke" >&2; exit 1; } ;; esac
     exit "${STUB_PLAN_RC:-2}" ;;
@@ -192,6 +192,10 @@ case "$url" in
   https://cloudresourcemanager.googleapis.com/*|https://bigquery.googleapis.com/*|https://iam.googleapis.com/*)
     if [ -n "${STUB_PERM_ERROR:-}" ]; then body='{"error":{"code":403,"message":"denied"}}'
     else body="$(jq -c --arg deny "${STUB_DENY:-}" '{permissions: [.permissions[] | select(. != $deny)]}' "$data")"; fi ;;
+  https://secretmanager.googleapis.com/*)
+    # STUB_SECRET_ONLY=<id>: only that secret grants anything.
+    if [ -n "${STUB_SECRET_ONLY:-}" ] && [[ "$url" != *"/secrets/$STUB_SECRET_ONLY:"* ]]; then body='{}'
+    else body="$(jq -c --arg deny "${STUB_SECRET_DENY:-}" '{permissions: [.permissions[] | select(. != $deny)]}' "$data")"; fi ;;
   https://artifactregistry.googleapis.com/*/tags/*)
     code="${STUB_IMAGE_CODE:-404}"; body='{}' ;;
   https://artifactregistry.googleapis.com/*)
@@ -503,6 +507,19 @@ check "release tag: ok" 'echo "$OUT" | grep -q "code version: tag v2.0.0" && ! e
 reset; STUB_NOT_GIT=1 run
 check "not a git checkout: warning" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "not a git checkout"'
 
+SYNC_CMD='gh workflow run "Sync Schemas to GCS" -R team-a/event-schemas -f force_sync=true'
+echo "after the workflow pull request: a full sync is asked for, never started"
+reset; run --apply --yes
+check "new pull request: the exact command" '[ $RC -eq 0 ] && echo "$OUT" | grep -q -F "$SYNC_CMD"'
+check "not run by the script" '! grep -q "^gh workflow" "$T/log"'
+reset; STUB_OPEN_PR=https://example.test/pr/7 run --apply --yes
+check "waiting pull request with other changes: reminder and command" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "Merge the workflow pull request.*pr/7" && echo "$OUT" | grep -q -F "$SYNC_CMD"'
+reset; printf 'LOG_ACTUAL_VALUES_FLAG = true\n' >> "$T/root/terraform_backend/terraform.tfvars"
+STUB_OPEN_PR=https://example.test/pr/7 STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current run --apply --yes
+check "waiting pull request only: command too" 'echo "$OUT" | grep -q -F "$SYNC_CMD"'
+reset; STUB_WF_CURRENT=1 run --apply --yes
+check "workflows current: no command" '! echo "$OUT" | grep -q force_sync'
+
 echo "review 1: a workflow pull request that waits for its merge is not opened again"
 reset; STUB_OPEN_PR=https://example.test/pr/7 run --apply --yes
 check "exit 0" '[ $RC -eq 0 ]'
@@ -590,6 +607,15 @@ check "never answers: fails after the wait, says it may still be spreading" '[ $
 plan ui "google_cloud_run_v2_service.streamlit_ui:update" "google_secret_manager_secret.validator_api_key[0]:create" \
   "google_secret_manager_secret_version.validator_api_key[0]:create,delete" "local_file.streamlit_env:delete,create" \
   "google_artifact_registry_repository.streamlit_repo:no-op"
+plan ui-iam "google_secret_manager_secret_iam_member.streamlit_validator_api_key_accessor[0]:create"
+# A token rotation on an existing secret, with the plan details Terraform gives (type, before);
+# the API key secret is in the plan too, unchanged.
+cat > "$T/fix/plan-ui-rotate.json" <<'EOF'
+{"resource_changes": [{"address": "google_secret_manager_secret_version.github_token", "type": "google_secret_manager_secret_version",
+  "change": {"actions": ["create", "delete"], "before": {"secret": "projects/123/secrets/ev-github-token"}}},
+ {"address": "google_secret_manager_secret.validator_api_key[0]", "type": "google_secret_manager_secret",
+  "change": {"actions": ["no-op"], "before": {"secret_id": "ev-api-key"}}}]}
+EOF
 plan ui-none "google_cloud_run_v2_service.streamlit_ui:no-op"
 plan ui-delete "google_cloud_run_v2_service.streamlit_ui:delete,create"
 plan ui-secret-delete "google_secret_manager_secret_version.github_token:delete"
@@ -727,8 +753,45 @@ reset_ui; STUB_DENY=run.services.update run
 check "UI credentials without Cloud Run rights: stops" 'ui_stops "Terraform credentials (Application Default Credentials) lack run.services.update"'
 reset_ui; run
 check "UI credentials are checked for Cloud Run" 'grep -q "^BODY https://cloudresourcemanager.googleapis.com/v1/projects/demo-project:testIamPermissions .*run.services.update" "$T/log.curlcfg"'
+reset_ui; sed -i.bak 's/^project_id          = "demo-project"/project_id          = "ui-project"/' "$T/root/terraform_ui/terraform.tfvars"; run
+check "UI permissions are tested in the UI's own project" 'grep -q "^BODY https://cloudresourcemanager.googleapis.com/v1/projects/ui-project:testIamPermissions .*run.services.update" "$T/log.curlcfg" && ! grep -q "^BODY https://cloudresourcemanager.googleapis.com/v1/projects/demo-project:testIamPermissions .*run.services.update" "$T/log.curlcfg"'
 reset; run --apply --yes --admin=boss@example.com
 check "no UI: no access.json, no UI plan" '[ $RC -eq 0 ] && [ ! -e "$T/log.put" ] && [ "$(called "terraform_ui")" -eq 0 ]'
+
+echo "UI credentials and Secret Manager: what the plan does there is checked"
+for perm in secretmanager.secrets.create secretmanager.versions.add secretmanager.versions.destroy; do
+  reset_ui; STUB_DENY=$perm run --apply --yes --admin=boss@example.com
+  check "$perm missing: stops before any change" 'ui_stops "Terraform credentials (Application Default Credentials) lack $perm"'
+done
+reset_ui; STUB_UI_PLAN=ui-iam STUB_DENY=secretmanager.secrets.setIamPolicy run --apply --yes --admin=boss@example.com
+check "setIamPolicy missing: stops before any change" 'ui_stops "lack secretmanager.secrets.setIamPolicy"'
+reset_ui; STUB_UI_PLAN=ui-none STUB_DENY=secretmanager.secrets.create run --apply --yes --admin=boss@example.com
+check "a plan without secrets asks for nothing there" '[ $RC -eq 0 ] && ! grep -q secretmanager "$T/log.curlcfg"'
+reset_ui; STUB_UI_PLAN=ui-rotate STUB_DENY=secretmanager.versions.add run --apply --yes --admin=boss@example.com
+check "granted on the secret itself (not the project): the upgrade goes on" '[ $RC -eq 0 ] && grep -q "url = \"https://secretmanager.googleapis.com/v1/projects/demo-project/secrets/ev-github-token:testIamPermissions\"" "$T/log.curlcfg"'
+reset_ui; STUB_UI_PLAN=ui-rotate STUB_DENY=secretmanager.versions.add STUB_SECRET_DENY=secretmanager.versions.add run --apply --yes --admin=boss@example.com
+check "missing on the project and on the secret: stops before any change" 'ui_stops "lack secretmanager.versions.add"'
+reset_ui; STUB_UI_PLAN=ui-rotate STUB_DENY=secretmanager.versions.add STUB_SECRET_ONLY=ev-api-key run --apply --yes --admin=boss@example.com
+check "a grant on another (unchanged) secret does not count" 'ui_stops "lack secretmanager.versions.add"'
+reset_ui; STUB_DENY=secretmanager.secrets.create run --apply --yes --skip-ui
+check "--skip-ui is not affected" '[ $RC -eq 0 ]'
+
+echo "settings that install.sh left empty are filled in"
+empty_ui() { reset_ui; printf 'validator_gateway_host = ""\nvalidator_api_key      = ""\nvalidator_api_key_uid  = "" # not found\n' >> "$T/root/terraform_ui/terraform.tfvars"; }
+empty_ui; run --admin=boss@example.com
+check "dry run: listed as changes, nothing written" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "change validator_gateway_host validator_api_key validator_api_key_uid" && uitfvars | grep -q "^validator_api_key      = \"\""'
+check "no 'differs' warning for an empty key" '! echo "$OUT" | grep -q "differs from the backend"'
+check "the plan gets them in a var file (the tfvars file beats the environment)" 'grep -q "terraform_ui plan .*-var-file=" "$T/log" && grep -q "^validator_api_key      = \"FAKE-API-KEY-999\"" "$T/log.varfile" && grep -q "^validator_gateway_host = \"gw.example.test\"" "$T/log.varfile"'
+check "the key is neither printed nor on a command line" '! echo "$OUT" | grep -q FAKE-API-KEY-999 && ! grep -q FAKE-API-KEY-999 "$T/log"'
+empty_ui; run --apply --yes --admin=boss@example.com
+check "apply: the lines are replaced, not repeated" '[ $RC -eq 0 ] && uitfvars | grep -q "^validator_api_key      = \"FAKE-API-KEY-999\"" && uitfvars | grep -q "^validator_api_key_uid  = \"11111111-" && uitfvars | grep -q "^validator_gateway_host = \"gw.example.test\"" && [ "$(uitfvars | grep -c -E "^validator_")" -eq 3 ]'
+empty_ui; STUB_NO_KEY_UID=1 run --apply --yes --admin=boss@example.com
+check "a value that cannot be found stays empty, with a warning" '[ $RC -eq 0 ] && uitfvars | grep -q "^validator_api_key_uid  = \"\"" && echo "$OUT" | grep -q "uid of the API key was not found"'
+
+echo "the gateway configuration holds no API key"
+TPL="$REPO/terraform_backend/src/templates/gateway_config_template.yaml.tpl"
+check "both security requirements have an empty list" '[ "$(grep -c -F -- "- api_key: []" "$TPL")" -eq 2 ] && ! grep -q -F "\${api_key}" "$TPL"'
+check "the key is not passed to the template" '! grep -q -E "^[[:space:]]*api_key[[:space:]]*=" "$REPO/terraform_backend/gateway.tf"'
 
 echo "a problem in the UI part stops before any change"
 # Backend without GitHub, UI with a repository: the UI's own token is the one that is used.

@@ -188,6 +188,14 @@ case " $CHANGED " in
 
 **\`$README\` is overwritten as a whole.** If you edited it, your text shows as removed lines in the diff: move it to another file or drop \`$README\` from this branch before merging." ;;
 esac
+# The new workflow uploads only the files a push changes, and merging this changes none of the schemas.
+case " $CHANGED " in
+  *" sync-to-gcs.yml "*) PR_BODY="$PR_BODY
+
+**After merging, run a full sync once.** Workspace folders already in the repository are not uploaded by the merge. Run \"Sync Schemas to GCS\" with \`force_sync\`:
+
+    gh workflow run \"Sync Schemas to GCS\" -R $REPO -f force_sync=true" ;;
+esac
 PR_JSON="$(jq -nc --arg t "$PR_TITLE" --arg h "$BRANCH" --arg b "$BASE" --arg body "$PR_BODY" \
     '{title: $t, head: $h, base: $b, body: $body}' \
   | gh api -X POST "repos/$REPO/pulls" --input - 2>"$TMP/err")" \
