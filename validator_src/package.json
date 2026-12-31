@@ -4,7 +4,7 @@
   "main": "index.js",
   "scripts": {
     "test": "node --test \"test/*.test.js\"",
-    "start": "dotenv npx functions-framework"
+    "start": "dotenv -- npx functions-framework --target=validateEvent"
   },
   "author": "r4v-su",
   "license": "ISC",
