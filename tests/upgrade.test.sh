@@ -83,10 +83,28 @@ cat > "$T/fix/plan-bucket-labels.json" <<'EOF'
   "after": {"name": "demo-bucket", "versioning": [{"enabled": true}], "labels": {}, "cors": []}}}]}
 EOF
 # Leftovers of an interrupted apply: the old gateway configuration and function archive are "deposed".
-cat > "$T/fix/plan-deposed.json" <<'EOF'
-{"resource_changes": [
-  {"address": "google_api_gateway_api_config.api_cfg", "deposed": "a1b2c3d4", "change": {"actions": ["delete"]}},
-  {"address": "google_storage_bucket_object.eventvalidatorfunction_object", "deposed": "e5f6a7b8", "change": {"actions": ["delete"]}}
+# prior_state: the current copies (cfg-new, cf-new.zip) and the gateway.
+PRIOR='"prior_state": {"values": {"root_module": {"resources": [
+  {"address": "google_api_gateway_gateway.api_gateway", "values": {"id": "projects/demo-project/locations/europe-west1/gateways/demo-gw"}},
+  {"address": "google_api_gateway_api_config.api_cfg", "values": {"api_config_id": "cfg-new"}},
+  {"address": "google_api_gateway_api_config.api_cfg", "deposed_key": "a1b2c3d4", "values": {"api_config_id": "cfg-old"}},
+  {"address": "google_storage_bucket_object.eventvalidatorfunction_object", "values": {"name": "cf-new.zip"}}]}}}'
+cat > "$T/fix/plan-deposed.json" <<EOF
+{$PRIOR, "resource_changes": [
+  {"address": "google_api_gateway_api_config.api_cfg", "deposed": "a1b2c3d4", "change": {"actions": ["delete"], "before": {"api_config_id": "cfg-old"}}},
+  {"address": "google_storage_bucket_object.eventvalidatorfunction_object", "deposed": "e5f6a7b8", "change": {"actions": ["delete"], "before": {"name": "cf-old.zip"}}}
+]}
+EOF
+# An old archive with the current file name, and a deposed copy of another resource: both block.
+cat > "$T/fix/plan-deposed-samename.json" <<EOF
+{$PRIOR, "resource_changes": [
+  {"address": "google_storage_bucket_object.eventvalidatorfunction_object", "deposed": "e5f6a7b8", "change": {"actions": ["delete"], "before": {"name": "cf-new.zip"}}}
+]}
+EOF
+cat > "$T/fix/plan-deposed-function.json" <<EOF
+{$PRIOR, "resource_changes": [
+  {"address": "google_api_gateway_api_config.api_cfg", "deposed": "a1b2c3d4", "change": {"actions": ["delete"], "before": {"api_config_id": "cfg-old"}}},
+  {"address": "google_cloudfunctions2_function.function", "deposed": "99aa88bb", "change": {"actions": ["delete"]}}
 ]}
 EOF
 cat > "$T/fix/plan-deposed-table.json" <<'EOF'
@@ -95,6 +113,13 @@ cat > "$T/fix/plan-deposed-table.json" <<'EOF'
 ]}
 EOF
 plan cfg-delete "google_api_gateway_api_config.api_cfg:delete"
+# The plan for the old copies when it also wants to change something else.
+cat > "$T/fix/plan-deposed-other.json" <<'EOF'
+{"resource_changes": [
+  {"address": "google_api_gateway_api_config.api_cfg", "deposed": "a1b2c3d4", "change": {"actions": ["delete"]}},
+  {"address": "google_api_gateway_api_config.api_cfg", "change": {"actions": ["create", "delete"]}}
+]}
+EOF
 
 # --- fakes ----------------------------------------------------------------------------------
 # Every fake logs its arguments to $STUB_LOG ("<tool> <args>"); secrets must never show up there.
@@ -112,10 +137,14 @@ case "${args[0]}" in
     exit "${STUB_PLAN_RC:-2}" ;;
   show) case "${args[2]}" in
       */ui.tfplan) env | grep '^TF_VAR_' | sort > "$STUB_LOG.tfvar"; cat "$STUB_FIX/plan-${STUB_UI_PLAN:-ui}.json" ;;
+      # The plan for the old copies: STUB_CLEANUP_PLAN before the changes, STUB_CLEANUP_AFTER after them.
+      */cleanup.tfplan) if [ -e "$STUB_LOG.cleanup-seen" ]; then cat "$STUB_FIX/plan-${STUB_CLEANUP_AFTER:-${STUB_CLEANUP_PLAN:-empty}}.json"
+                        else touch "$STUB_LOG.cleanup-seen"; cat "$STUB_FIX/plan-${STUB_CLEANUP_PLAN:-empty}.json"; fi ;;
       *) cat "$STUB_FIX/plan-${STUB_PLAN:-normal}.json" ;;
     esac ;;
   apply) case "$*" in
       *ui.tfplan) [ -z "${STUB_UI_APPLY_FAIL:-}" ] || { echo "ui apply broke" >&2; exit 1; } ;;
+      *cleanup.tfplan) [ -z "${STUB_CLEANUP_APPLY_FAIL:-}" ] || { echo "cleanup apply broke" >&2; exit 1; } ;;
       *) [ -z "${STUB_APPLY_FAIL:-}" ] || { echo "apply broke" >&2; exit 1; } ;;
     esac ;;
   output)
@@ -149,6 +178,9 @@ case "$*" in
     [ -n "${STUB_NO_CLOUDBUILD:-}" ] || echo "cloudbuild.googleapis.com" ;;
   "builds submit "*) [ -z "${STUB_BUILD_FAIL:-}" ] || { echo "ERROR: build step 2 broke" >&2; exit 1; }; echo "built" ;;
   "projects describe "*) echo "${STUB_PROJECT_SEEN:-demo-project}" ;;
+  "api-gateway gateways describe "*)
+    [ -z "${STUB_GW_DESCRIBE_FAIL:-}" ] || { echo "ERROR: 403" >&2; exit 1; }
+    printf 'projects/123/locations/global/apis/demo-api/configs/%s\t%s\n' "${STUB_GW_LIVE:-cfg-new}" "${STUB_GW_UPDATED:-2020-01-01T00:00:00.123456Z}" ;;
   "functions describe "*)
     [ -z "${STUB_FN_MISSING:-}" ] || exit 1
     n=$(( $(cat "$STUB_LOG.fn" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB_LOG.fn"
@@ -294,7 +326,8 @@ EOF
         STUB_RUN_FAIL STUB_RUN_UI STUB_PERM_ERROR STUB_DENY STUB_GW_WS STUB_GW_OLD STUB_GH_EXPIRY STUB_NOT_GIT \
         STUB_DIRTY STUB_TAG STUB_BRANCH STUB_WF_FAIL STUB_WF_CURRENT STUB_GW_FAIL_TIMES STUB_OPEN_PR STUB_PULLS_FAIL STDIN \
         STUB_UI_PLAN STUB_UI_APPLY_FAIL STUB_NO_KEY_UID STUB_GCS_DENIED STUB_ACCESS STUB_PUT_FAIL \
-        STUB_UI_PLAN_FAIL STUB_UI_TOKEN_EXPIRED STUB_SERVICES_FAIL STUB_NO_CLOUDBUILD STUB_BUILD_FAIL STUB_IMAGE_CODE STUB_REPO_CODE
+        STUB_UI_PLAN_FAIL STUB_UI_TOKEN_EXPIRED STUB_SERVICES_FAIL STUB_NO_CLOUDBUILD STUB_BUILD_FAIL STUB_IMAGE_CODE STUB_REPO_CODE \
+        STUB_CLEANUP_PLAN STUB_CLEANUP_AFTER STUB_CLEANUP_APPLY_FAIL STUB_GW_LIVE STUB_GW_DESCRIBE_FAIL STUB_GW_UPDATED
 }
 
 # run <args...>: output in $OUT, exit code in $RC, calls in $T/log.
@@ -308,6 +341,7 @@ run() {
 }
 called()   { grep -c -E "$1" "$T/log"; }
 line_of()  { grep -n -E "$1" "$T/log" | head -1 | cut -d: -f1; }
+last_line_of() { grep -n -E "$1" "$T/log" | tail -1 | cut -d: -f1; }
 tfvars()   { cat "$T/root/terraform_backend/terraform.tfvars"; }
 backups()  { ls -1 "$T/root/backups" 2>/dev/null | grep -c . ; }
 mode()     { stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"; }
@@ -321,7 +355,9 @@ check "exit 0" '[ $RC -eq 0 ]'
 check "says it is a dry run" 'echo "$OUT" | grep -q "Dry run: nothing was changed"'
 check "lists the planned changes" 'echo "$OUT" | grep -q "update  *google_bigquery_table.event_validator_data_table"'
 check "no apply, snapshot, clustering, PR, backups or tfvars change" 'no_change'
-check "plan uses exactly the four targets" '[ "$(grep "^terraform .* plan" "$T/log" | grep -o -- "-target=[^ ]*" | sort | tr "\n" " ")" = "-target=google_api_gateway_gateway.api_gateway -target=google_bigquery_table.event_validator_data_table -target=google_cloudfunctions2_function.function -target=google_storage_bucket.eventvalidator_schemas_bucket " ]'
+check "plan uses exactly the four targets" '[ "$(grep "^terraform .* plan .*upgrade.tfplan" "$T/log" | grep -o -- "-target=[^ ]*" | sort | tr "\n" " ")" = "-target=google_api_gateway_gateway.api_gateway -target=google_bigquery_table.event_validator_data_table -target=google_cloudfunctions2_function.function -target=google_storage_bucket.eventvalidator_schemas_bucket " ]'
+check "the plan for the old copies names exactly their two targets" '[ "$(grep "^terraform .* plan .*cleanup.tfplan" "$T/log" | head -1 | grep -o -- "-target=[^ ]*" | sort | tr "\n" " ")" = "-target=google_api_gateway_api_config.api_cfg -target=google_storage_bucket_object.eventvalidatorfunction_object " ]'
+check "a dry run says the replaced copies are deleted after the final check" 'echo "$OUT" | grep -q "old copies: *the old gateway configuration and function archive are deleted after the final check$"'
 check "the plan is saved to a file" 'grep "^terraform .* plan" "$T/log" | grep -q -- "-out="'
 check "--dry-run is the same" 'reset; run --dry-run; [ $RC -eq 0 ] && no_change'
 
@@ -573,6 +609,55 @@ check "a commented-out credentials_file is ignored (ADC)" '[ $RC -eq 0 ] && [ ! 
 echo "review 4: leftovers of an interrupted apply do not block the re-run"
 reset; STUB_PLAN=deposed run
 check "deleting the deposed gateway configuration and archive is allowed" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "NOT ALLOWED" && echo "$OUT" | grep -q "left over from an earlier run"'
+
+echo "old copies (deposed gateway configuration and function archives): deleted only after the final check"
+up_to_date() { printf 'LOG_ACTUAL_VALUES_FLAG = true\n' >> "$T/root/terraform_backend/terraform.tfvars"; }
+reset; STUB_PLAN=normal STUB_CLEANUP_AFTER=deposed run --apply --yes --skip-ui
+check "upgrade that replaces them: deleted with the second saved plan" '[ $RC -eq 0 ] && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 1 ] && echo "$OUT" | grep -q "ok: deleted 2 old copy/copies: google_api_gateway_api_config.api_cfg x1, google_storage_bucket_object.eventvalidatorfunction_object x1"'
+check "deleted after the main apply and after the gateway check" '[ "$(line_of "^terraform .* apply .*cleanup.tfplan")" -gt "$(line_of "^terraform .* apply .*upgrade.tfplan")" ] && [ "$(line_of "^terraform .* apply .*cleanup.tfplan")" -gt "$(last_line_of "^curl ")" ]'
+check "the cleanup plan is made again after the changes" '[ "$(called "^terraform .* plan .*cleanup.tfplan")" -eq 2 ]'
+reset; STUB_PLAN=normal STUB_CLEANUP_AFTER=deposed STUB_GW_OLD=1 run --apply --yes --skip-ui
+check "final check fails: the old copies stay" '[ $RC -eq 1 ] && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 0 ]'
+reset; STUB_PLAN=empty STUB_CLEANUP_PLAN=deposed run
+check "only leftovers, dry run: listed, nothing changed" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "Old copies left over from an earlier run" && echo "$OUT" | grep -q "(2 left over now)" && echo "$OUT" | grep -q "Dry run: nothing was changed" && no_change'
+reset; up_to_date
+STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_CLEANUP_PLAN=deposed run --apply --yes --skip-ui
+check "only leftovers, apply: not 'nothing to upgrade', no main apply, no snapshot, only their deletion" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "Nothing to upgrade" && [ "$(called "^terraform .* apply")" -eq 1 ] && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 1 ] && [ "$(called "^bq .* (cp|update) ")" -eq 0 ] && echo "$OUT" | grep -q "Upgrade done"'
+reset; STUB_PLAN=empty STUB_CLEANUP_PLAN=deposed STDIN=/dev/null run --apply --skip-ui
+check "only leftovers: asks first (no answer = nothing deleted)" '[ $RC -eq 1 ] && [ "$(called "^terraform .* apply")" -eq 0 ]'
+reset; up_to_date
+STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_CLEANUP_PLAN=deposed-other run --apply --yes --skip-ui
+check "left over, but their plan changes something else: named, 'nothing to upgrade', no backup, nothing applied" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "warning: the old copies are not deleted: their plan also has google_api_gateway_api_config.api_cfg (create,delete)" && echo "$OUT" | grep -q "Nothing to upgrade" && [ ! -d "$T/root/backups" ] && [ "$(called "^terraform .* apply")" -eq 0 ] && echo "$OUT" | tail -1 | grep -q "^Not done: old copies are left"'
+reset; STUB_PLAN=normal STUB_CLEANUP_AFTER=deposed-other run --apply --yes --skip-ui
+check "after the changes their plan changes something else: not applied, exit 1, said at the end" '[ $RC -eq 1 ] && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 0 ] && echo "$OUT" | grep -q "were not deleted: the plan also changes google_api_gateway_api_config.api_cfg (create,delete)" && echo "$OUT" | tail -3 | grep -q "look at that plan by hand, a re-run does not delete them"'
+reset; STUB_PLAN=empty STUB_CLEANUP_PLAN=deposed STUB_CLEANUP_APPLY_FAIL=1 run --apply --yes --skip-ui
+check "deleting them fails: everything else done, exit 1, said at the end" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "were not deleted (see above). Run upgrade.sh again." && echo "$OUT" | grep -q "Upgrade done" && echo "$OUT" | tail -3 | grep -q "Everything else is done; run ./upgrade.sh --apply again"'
+reset; up_to_date
+STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_CLEANUP_PLAN=deposed run --skip-ui
+check "only leftovers, dry run: the final check runs (a re-run after a failed check checks again)" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "gateway and validator answer on /eventsValidator " && echo "$OUT" | grep -q "Dry run: nothing was changed" && [ "$(called "^terraform .* apply")" -eq 0 ] && [ "$(called "^bq .* (cp|update) ")" -eq 0 ] && [ ! -d "$T/root/backups" ]'
+reset; up_to_date
+STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_CLEANUP_PLAN=deposed STUB_GW_OLD=1 run --skip-ui
+check "only leftovers, dry run, the gateway fails: says so, exit 1" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Only old copies are left to delete, but the installation fails the final check"'
+reset; STUB_PLAN=empty STUB_CLEANUP_PLAN=deposed run --apply --yes --skip-ui
+check "asks which configuration the gateway serves, for the right gateway" 'grep -q "^gcloud api-gateway gateways describe demo-gw --project=demo-project --location=europe-west1 --format=value(apiConfig,updateTime)" "$T/log" && ! echo "$OUT" | grep -q "waiting .* before deleting"'
+check "the list names the old configuration and archive" 'echo "$OUT" | grep -q "google_api_gateway_api_config.api_cfg (deposed a1b2c3d4: cfg-old)" && echo "$OUT" | grep -q "eventvalidatorfunction_object (deposed e5f6a7b8: cf-old.zip)"'
+reset; STUB_PLAN=empty STUB_CLEANUP_PLAN=deposed STUB_GW_UPDATED="$(date -u +%Y-%m-%dT%H:%M:%S.5Z)" run --apply --yes --skip-ui
+check "the gateway changed just now: waits the rollout time, then deletes" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "waiting 1 minute(s) before deleting the old gateway configuration" && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 1 ]'
+reset; STUB_PLAN=empty STUB_CLEANUP_PLAN=deposed STUB_GW_UPDATED=garbage run --apply --yes --skip-ui
+check "unknown time of the gateway change: waits the full time" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "waiting 1 minute(s) before deleting" && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 1 ]'
+reset; STUB_DENY=apigateway.gateways.get run
+check "the gcloud account needs apigateway.gateways.get, asked up front" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "gcloud account: apigateway.gateways.get"'
+reset; STUB_PLAN=empty STUB_CLEANUP_PLAN=deposed STUB_GW_LIVE=cfg-old run --apply --yes --skip-ui
+check "the gateway still serves the old configuration: not deleted, exit 1" '[ $RC -eq 1 ] && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 0 ] && echo "$OUT" | grep -q "the gateway serves cfg-old, not the current configuration cfg-new. Run upgrade.sh again in a few minutes."'
+reset; STUB_PLAN=empty STUB_CLEANUP_PLAN=deposed STUB_GW_DESCRIBE_FAIL=1 run --apply --yes --skip-ui
+check "cannot read the gateway: not deleted, exit 1" '[ $RC -eq 1 ] && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 0 ] && echo "$OUT" | grep -q "cannot read which configuration the gateway serves"'
+reset; up_to_date
+STUB_PLAN=empty STUB_PLAN_RC=0 STUB_TABLE=table-current STUB_WF_CURRENT=1 STUB_CLEANUP_PLAN=deposed-samename run --apply --yes --skip-ui
+check "an old archive with the current file name is never deleted" '[ $RC -eq 0 ] && [ "$(called "^terraform .* apply")" -eq 0 ] && echo "$OUT" | grep -q "eventvalidatorfunction_object (deposed e5f6a7b8, same file name as the current archive)" && echo "$OUT" | grep -q "Nothing to upgrade"'
+reset; STUB_PLAN=normal STUB_CLEANUP_AFTER=deposed-function run --apply --yes --skip-ui
+check "a deposed copy of another resource blocks the deletion" '[ $RC -eq 1 ] && [ "$(called "^terraform .* apply .*cleanup.tfplan")" -eq 0 ] && echo "$OUT" | grep -q "the plan also changes google_cloudfunctions2_function.function (deposed 99aa88bb, delete)"'
+reset; STUB_PLAN=empty run --apply --yes --skip-ui
+check "nothing replaced, nothing left over: no cleanup section, no extra apply" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "Old copies" && [ "$(called "^terraform .* apply")" -eq 0 ]'
 reset; STUB_PLAN=deposed-table run --apply --yes
 check "a deposed table is still blocked" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "NOT ALLOWED" && no_change'
 reset; STUB_PLAN=cfg-delete run --apply --yes

@@ -11,8 +11,8 @@
 #      a fully successful run, and only when they are older than 7 days and not among the 3 newest,
 #      so the copy taken before the first change of an upgrade survives any number of re-runs;
 #   2. the saved Terraform plan is applied (log table, function, gateway, schema bucket versioning;
-#      only -target, never a full apply). Terraform updates the table before the function, because the function refers
-#      to the table;
+#      only -target, never a full apply). Terraform updates the table before the function, because
+#      the function refers to the table;
 #   3. the table clustering is updated with `bq update` (Terraform ignores clustering changes,
 #      changing them there would recreate the table);
 #   4. GitHub mode: the schema repository workflows are updated through a pull request
@@ -20,6 +20,8 @@
 #   5. final check: the function is ACTIVE and the gateway answers a dry-run request on both paths
 #      (it waits up to 15 minutes for a new gateway configuration to spread). The final check also
 #      runs when there is nothing left to upgrade, so a re-run after a failed check checks again;
+#   5b. only after a passed final check: the old gateway configuration and old function archives,
+#      kept by Terraform as "deposed", are deleted with a second saved plan that holds nothing else;
 #   6. UI (only when there is one): access.json is created when it is missing (never overwritten;
 #      ./ui-setup.sh), then the UI settings are added to terraform_ui/terraform.tfvars
 #      (streamlit_image_tag is changed to the new image) and the shown full terraform_ui plan is
@@ -350,7 +352,7 @@ for check in "TF project $TF_PROJECT_PERMS" \
              "TF bucket storage.objects.create storage.objects.delete" \
              "TF schemas storage.buckets.update" \
              "TF sa iam.serviceAccounts.actAs" \
-             "CLI project bigquery.jobs.create cloudfunctions.functions.get" \
+             "CLI project bigquery.jobs.create cloudfunctions.functions.get apigateway.gateways.get" \
              "CLI table bigquery.tables.get bigquery.tables.update bigquery.tables.createSnapshot"; do
   set -- $check
   who="$1" scope="$2"; shift 2
@@ -402,6 +404,9 @@ jq -r '.resource_changes[]? | select(.change.actions != ["no-op"] and .change.ac
 allowed() { # <address without index> <actions> <deposed or ->
   # An interrupted earlier apply can leave the old gateway configuration or the old function
   # archive in the state as "deposed": deleting that leftover is what the earlier run meant to do.
+  # With the four targets above Terraform does not plan them (they are only dependencies; checked
+  # with Terraform 1.13), so they are normally deleted after the final check (6b). Should a
+  # version plan them here, this apply deletes them, right after the gateway update.
   if [ "$3" = "deposed" ]; then
     case "$1|$2" in
       google_api_gateway_api_config.api_cfg\|delete|google_storage_bucket_object.eventvalidatorfunction_object\|delete) return 0 ;;
@@ -458,6 +463,98 @@ if [ -n "$BLOCKED" ]; then
   exit 1
 fi
 echo
+
+# Old copies. The gateway configuration and the function archive are replaced "create before
+# destroy". As dependencies of the gateway and the function, only their new copy is in the plan
+# above: the old one stays in the state as "deposed" and in the project (an old gateway
+# configuration can hold the API key in plain text). They are deleted with a second plan that
+# names them as targets, and only after the final check passed: the gateway may still be spreading
+# the new configuration when Terraform returns.
+CLEANUP_PLAN="$TMP/cleanup.tfplan"
+# Only these two may go, and an old archive only when its file name differs from the current
+# one's (deleting it would delete the live file). Any other change, a deposed copy of any other
+# resource included, is "other": it blocks the deletion.
+OLD_COPY_JQ='
+  def current($a): [.prior_state.values.root_module.resources[]? | select(.address == $a and (.deposed_key | not)) | .values] | first // {};
+  (current("google_storage_bucket_object.eventvalidatorfunction_object").name // "") as $obj
+  | .resource_changes[]? | select(.change.actions != ["no-op"] and .change.actions != ["read"])
+  | if (.deposed and .change.actions == ["delete"])
+       and (.address == "google_api_gateway_api_config.api_cfg"
+            or (.address == "google_storage_bucket_object.eventvalidatorfunction_object"
+                and ($obj == "" or (.change.before.name // "") != $obj)))
+    then "old\t\(.address)\t\(.deposed)\t\(.change.before.api_config_id // .change.before.name // "")"
+    elif .deposed and .change.actions == ["delete"] and .address == "google_storage_bucket_object.eventvalidatorfunction_object"
+    then "other\t\(.address) (deposed \(.deposed), same file name as the current archive)"
+    elif .deposed then "other\t\(.address) (deposed \(.deposed), \(.change.actions | join(",")))"
+    else "other\t\(.address) (\(.change.actions | join(",")))" end'
+plan_old_copies() { # writes $TMP/old-copies.tsv (address, deposed key, name) and $TMP/old-other.tsv (anything else)
+  local rc
+  set +e
+  terraform -chdir="$BACKEND" plan -input=false -no-color -detailed-exitcode -out="$CLEANUP_PLAN" \
+    -target=google_api_gateway_api_config.api_cfg \
+    -target=google_storage_bucket_object.eventvalidatorfunction_object > "$TMP/cleanup-plan.log" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || return 1
+  terraform -chdir="$BACKEND" show -json "$CLEANUP_PLAN" > "$TMP/cleanup.json" 2>"$TMP/err" || return 1
+  jq -r "$OLD_COPY_JQ" "$TMP/cleanup.json" > "$TMP/old-all.tsv" 2>"$TMP/err" || return 1
+  awk 'sub(/^old\t/, "")' "$TMP/old-all.tsv" > "$TMP/old-copies.tsv"
+  awk 'sub(/^other\t/, "")' "$TMP/old-all.tsv" > "$TMP/old-other.tsv"
+}
+# Never delete the configuration the gateway serves: it must serve the current one (Terraform's
+# gateway update has finished by then). Prints the problem, nothing when it is safe; the time of the
+# gateway's last change goes to $TMP/gw-updated for rollout_wait.
+gateway_problem() {
+  grep -q '^google_api_gateway_api_config\.api_cfg' "$TMP/old-copies.tsv" || return 0
+  local gw cur live
+  gw="$(jq -r '[.prior_state.values.root_module.resources[]? | select(.address == "google_api_gateway_gateway.api_gateway" and (.deposed_key | not)) | .values.id] | first // ""' "$TMP/cleanup.json")"
+  cur="$(jq -r '[.prior_state.values.root_module.resources[]? | select(.address == "google_api_gateway_api_config.api_cfg" and (.deposed_key | not)) | .values.api_config_id] | first // ""' "$TMP/cleanup.json")"
+  if [ -z "$gw" ] || [ -z "$cur" ]; then echo "the gateway or its current configuration is not in the Terraform state"; return 0; fi
+  live="$(gcloud api-gateway gateways describe "${gw##*/}" \
+    --project="$(printf '%s' "$gw" | sed -n 's#^projects/\([^/]*\)/.*#\1#p')" \
+    --location="$(printf '%s' "$gw" | sed -n 's#.*/locations/\([^/]*\)/.*#\1#p')" \
+    --format='value(apiConfig,updateTime)' 2>/dev/null || true)"
+  printf '%s' "$live" | awk -F'\t' '{ print $2 }' > "$TMP/gw-updated"
+  live="$(printf '%s' "$live" | awk -F'\t' '{ print $1 }')"
+  live="${live##*/}"
+  if [ -z "$live" ]; then echo "cannot read which configuration the gateway serves (gcloud api-gateway gateways describe)"
+  elif [ "$live" != "$cur" ]; then echo "the gateway serves $live, not the current configuration $cur"; fi
+}
+# The gateway's update ends before every region serves the new configuration: the old one is
+# deleted only when the gateway's last change is GATEWAY_WAIT old (the full time when unknown).
+rollout_wait() {
+  grep -q '^google_api_gateway_api_config\.api_cfg' "$TMP/old-copies.tsv" || return 0
+  local t since age left
+  t="$(cat "$TMP/gw-updated" 2>/dev/null || true)"
+  since="$(jq -n --arg t "$t" '$t | sub("\\.[0-9]+"; "") | fromdateiso8601' 2>/dev/null || true)"
+  if [ -n "$since" ]; then age=$(( $(date -u +%s) - since )); else age=0; fi
+  left=$(( GATEWAY_WAIT - age ))
+  [ "$left" -gt 0 ] || return 0
+  echo "  waiting $(( (left + 59) / 60 )) minute(s) before deleting the old gateway configuration: the gateway changed $(( age / 60 )) minute(s) ago, and a new configuration can take up to $((GATEWAY_WAIT / 60)) minutes to reach every region..."
+  sleep "$left"
+}
+plan_old_copies || { tail -30 "$TMP/cleanup-plan.log" >&2; die "terraform plan for the old gateway configuration and function archives failed."; }
+OLD_COPIES="$(grep -c . "$TMP/old-copies.tsv" || true)"
+# This run replaces them itself: their old copies become "deposed" during the apply.
+REPLACES_COPIES="$(grep -c -E '^(google_api_gateway_api_config\.api_cfg|google_storage_bucket_object\.eventvalidatorfunction_object)'"$(printf '\t')"'create,delete' "$TMP/changes.tsv" || true)"
+# Nothing else to apply, but their plan holds something else (a change, or an old copy that may
+# not go): they cannot be deleted on their own. Named, and not counted as work, so a re-run does
+# not back up and ask again every time for a deletion it will not make. (With Terraform changes,
+# the plan holds this run's own new copies; it is made again after the changes.)
+OLD_PENDING="$OLD_COPIES"
+OLD_BLOCKED=""
+if [ "$TF_CHANGES" -eq 0 ] && [ -s "$TMP/old-other.tsv" ]; then
+  OLD_PENDING=0
+  OLD_BLOCKED="$(tr '\n' ' ' < "$TMP/old-other.tsv" | sed 's/ $//')"
+fi
+if [ "$OLD_COPIES" -gt 0 ] || [ -n "$OLD_BLOCKED" ]; then
+  echo "Old copies left over from an earlier run$( [ -z "$OLD_BLOCKED" ] && echo " (deleted after the final check)")"
+  while IFS="$(printf '\t')" read -r address key name; do
+    printf '  %-18s %s (deposed %s%s)\n' delete "$address" "$key" "${name:+: ${name##*/}}"
+  done < "$TMP/old-copies.tsv"
+  [ -z "$OLD_BLOCKED" ] || warn "the old copies are not deleted: their plan also has $OLD_BLOCKED. Look at it by hand (terraform -chdir=terraform_backend plan -target=google_api_gateway_api_config.api_cfg -target=google_storage_bucket_object.eventvalidatorfunction_object)."
+  echo
+fi
 
 # ---------------------------------------------------------------------------------------------
 # UI (step 8 of the upgrade): settings, access.json and a full terraform_ui plan. Only reading here.
@@ -853,6 +950,11 @@ if grep -q "^google_storage_bucket\.eventvalidator_schemas_bucket$(printf '\t')u
   RETENTION="$(sed -n 's/^[[:space:]]*schema_version_retention_days[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$TFVARS" | head -1)"
   echo "  schema bucket:      versioning on, old versions of files are kept ${RETENTION:-30} days"
 fi
+if [ -n "$OLD_BLOCKED" ]; then
+  echo "  old copies:         not deleted (see the warning above)"
+elif [ "$OLD_COPIES" -gt 0 ] || [ "$REPLACES_COPIES" -gt 0 ]; then
+  echo "  old copies:         the old gateway configuration and function archive are deleted after the final check$( [ "$OLD_COPIES" -gt 0 ] && echo " ($OLD_COPIES left over now)")"
+fi
 echo "  workspace column:   $( [ "$HAS_WS_COLUMN" = "true" ] && echo "present" || echo "added by the Terraform change" )"
 echo "  table clustering:   $( [ "$NEED_CLUSTERING" -eq 1 ] && echo "${CURRENT_CLUSTERING:-none} -> $CLUSTERING (bq update)" || echo "up to date" )"
 echo "  schema workflows:   $WORKFLOWS_STATE$( [ "$NEED_WORKFLOWS" -eq 1 ] && echo " (a pull request is opened; merge it)" )"
@@ -885,8 +987,9 @@ fi
 echo
 
 NEED_BACKEND=1
+ONLY_OLD=0
 if [ "$TF_CHANGES" -eq 0 ] && [ "$NEED_CLUSTERING" -eq 0 ] && [ "$NEED_WORKFLOWS" -eq 0 ] && [ -z "$MISSING_KEYS" ]; then
-  NEED_BACKEND=0
+  if [ "$OLD_PENDING" -eq 0 ]; then NEED_BACKEND=0; else ONLY_OLD=1; fi
 fi
 
 if [ "$NEED_BACKEND" -eq 0 ] && [ "$NEED_UI" -eq 0 ] && [ "$NEED_ACCESS" -eq 0 ]; then
@@ -901,10 +1004,16 @@ if [ "$NEED_BACKEND" -eq 0 ] && [ "$NEED_UI" -eq 0 ] && [ "$NEED_ACCESS" -eq 0 ]
   # change), so the dry-run requests write nothing.
   final_check || die "Nothing needed changing, but the installation fails the final check (see above). If only the gateway failed, it may still be spreading a new configuration: wait a few minutes and run upgrade.sh again."
   [ "$SKIP_UI" -eq 0 ] || echo "$UI_LATER"
+  [ -z "$OLD_BLOCKED" ] || echo "Not done: old copies are left that upgrade.sh does not delete on its own (see the warning under \"Old copies\"; an old gateway configuration can hold the API key in plain text). Look at their plan by hand."
   exit 0
 fi
 
 if [ "$APPLY" -ne 1 ]; then
+  # Only old copies left: the installation is otherwise up to date, so a re-run after a failed final
+  # check must check again here too (same reasoning as above: nothing deployed differs).
+  if [ "$ONLY_OLD" -eq 1 ] && [ "$NEED_UI" -eq 0 ] && [ "$NEED_ACCESS" -eq 0 ]; then
+    final_check || die "Only old copies are left to delete, but the installation fails the final check (see above). If only the gateway failed, it may still be spreading a new configuration: wait a few minutes and run upgrade.sh again."
+  fi
   echo "Dry run: nothing was changed. Run again with --apply to make these changes."
   [ "$SKIP_UI" -eq 0 ] || echo "$UI_LATER"
   exit 0
@@ -1024,6 +1133,35 @@ if ! final_check; then
   restore_hint
   die "The upgrade finished with errors in the final check (see above). If only the gateway failed, it may still be spreading the new configuration: wait a few minutes and run upgrade.sh again before restoring anything."
 fi
+
+# ---------------------------------------------------------------------------------------------
+# 6b. Old copies: deleted only now, with a fresh plan that may hold nothing but their deletion.
+#     A problem here is a warning: the upgrade itself is done, a re-run deletes them.
+# ---------------------------------------------------------------------------------------------
+CLEANUP_FAILED=0
+CLEANUP_BLOCKED=0
+if [ "$OLD_PENDING" -gt 0 ] || [ "$REPLACES_COPIES" -gt 0 ]; then
+  echo "Old copies"
+  CLEANUP_FAILED=1
+  if ! plan_old_copies; then
+    warn "the old gateway configuration and function archives were not deleted: the plan failed. Run upgrade.sh again."
+  elif [ -s "$TMP/old-other.tsv" ]; then
+    CLEANUP_BLOCKED=1
+    warn "the old gateway configuration and function archives were not deleted: the plan also changes $(tr '\n' ' ' < "$TMP/old-other.tsv" | sed 's/ $//'). Look at it by hand (terraform -chdir=terraform_backend plan -target=google_api_gateway_api_config.api_cfg -target=google_storage_bucket_object.eventvalidatorfunction_object)."
+  elif [ ! -s "$TMP/old-copies.tsv" ]; then
+    CLEANUP_FAILED=0
+    okay "nothing left to delete"
+  elif problem="$(gateway_problem)"; [ -n "$problem" ]; then
+    warn "the old gateway configuration and function archives were not deleted: $problem. Run upgrade.sh again in a few minutes."
+  elif rollout_wait && terraform -chdir="$BACKEND" apply -input=false -no-color "$CLEANUP_PLAN" > "$TMP/cleanup-apply.log" 2>&1; then
+    CLEANUP_FAILED=0
+    okay "deleted $(grep -c . "$TMP/old-copies.tsv") old copy/copies: $(cut -f1 "$TMP/old-copies.tsv" | sort | uniq -c | awk '{printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1}')"
+  else
+    tail -10 "$TMP/cleanup-apply.log" >&2
+    warn "the old gateway configuration and function archives were not deleted (see above). Run upgrade.sh again."
+  fi
+  echo
+fi
 # ---------------------------------------------------------------------------------------------
 # 7. access.json (created once) and the UI.
 # ---------------------------------------------------------------------------------------------
@@ -1074,7 +1212,8 @@ if [ "$NEED_UI" -eq 1 ]; then
   echo
 fi
 
-rotate_backups
+# Old backups go only after a fully successful run.
+[ "$CLEANUP_FAILED" -eq 1 ] || rotate_backups
 if [ "$ACCESS_FAILED" -eq 1 ]; then
   die "access.json could not be created (see above). Everything else is done; access control was not changed."
 fi
@@ -1086,4 +1225,9 @@ if [ -n "$PR_LINE$WORKFLOWS_PR" ]; then
 fi
 if [ "$UI_DECLINED" -eq 1 ]; then echo "UI: not updated. Run ./upgrade.sh --apply again when you are ready."; fi
 [ "$SKIP_UI" -eq 0 ] || echo "$UI_LATER"
+if [ "$CLEANUP_BLOCKED" -eq 1 ]; then
+  die "the old gateway configuration and function archives were not deleted: their plan also changes something else (see the warning under \"Old copies\"). An old gateway configuration can hold the API key in plain text. Everything else is done; look at that plan by hand, a re-run does not delete them."
+elif [ "$CLEANUP_FAILED" -eq 1 ]; then
+  die "the old gateway configuration and function archives were not deleted (see the warning under \"Old copies\"). An old gateway configuration can hold the API key in plain text. Everything else is done; run ./upgrade.sh --apply again."
+fi
 exit 0

@@ -30,6 +30,13 @@ once.
   `terraform_ui/terraform.tfvars` and the full `terraform_ui` plan shown before is applied.
 - **Access control is not turned on** unless you pass `--enable-access-control`; without it a missing
   setting is added as `access_control = "off"`.
+- **The old gateway configuration and old function archives are deleted** after the final check, with
+  a second saved plan that may hold nothing else. Before this release the gateway configuration held
+  the API key in plain text, so the old one should not stay. They are deleted only when the gateway
+  serves the new configuration and its last change is 15 minutes old: the script waits for the rest
+  of that time. Your gcloud account needs `apigateway.gateways.get` (for example the ApiGateway
+  Viewer role). If they cannot be deleted, the script says so at the end and exits with an error.
+  The rest of the upgrade is already done.
 
 **If the UI cannot be upgraded, nothing is upgraded.** All UI checks run before the first change, and
 the script stops with the reason. Run it from the directory the UI was installed from (the one with
