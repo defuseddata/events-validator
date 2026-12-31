@@ -185,6 +185,9 @@ def _apply_deep_link(ids: list) -> None:
     action, target = resolve_query_workspace(param, ids, current)
     if action == "switch":
         _request_switch(target)
+        if get_current_workspace() != current:
+            # As after the dialog: the gate and the page start again in the new workspace.
+            st.rerun()
     elif action in ("invalid", "unknown"):
         st.warning(f"Workspace '{md_text(target[:80])}' does not exist or is not available; "
                    f"staying in {md_text(current)}.")

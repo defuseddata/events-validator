@@ -271,6 +271,22 @@ class CopyWithoutDefaultRegistryTests(GitHubCase):
         self.assertIn("a copy of the 2 files", self.gh.prs[0]["body"])
 
 
+class CopyFromRepoRootTests(GitHubCase):
+    """SCHEMA_REPO_PATH="": default's schemas sit next to the app's own files."""
+
+    files = {"purchase.json": "{}", "repo.json": "{}",
+             "access.json": '{"version": 1, "admins": ["a@example.com"], "workspaces": {}}',
+             "workspaces.json": '{"workspaces": []}'}
+
+    def test_the_copy_leaves_the_app_files_behind(self):
+        with patch.object(github, "SCHEMA_REPO_PATH", ""):
+            r = wa.create_workspace("demo-c", "Demo C", copy_default=True)
+        self.assertTrue(r["ok"], r["message"])
+        files = self.gh.files_at(self.branch("create", "demo-c"))
+        self.assertEqual(sorted(p for p in files if p.startswith("demo-c/")),
+                         ["demo-c/purchase.json", "demo-c/repo.json"])
+
+
 class RaceTests(GitHubCase):
     """Two admins pass the "one request at a time" check in the same moment."""
 

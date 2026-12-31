@@ -1,9 +1,14 @@
 import os
+import sys
 import unittest
+from unittest.mock import MagicMock, patch
 
 from streamlit.testing.v1 import AppTest
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../app"))
+sys.path.append(APP_DIR)
+
+from helpers import github
 
 SCRIPT = f"""
 import sys
@@ -72,6 +77,35 @@ class TestRequestBranchesHidden(unittest.TestCase):
         self.assertEqual(at.session_state["branch"], "main")
         self.assertEqual(at.selectbox(key="t_branch").value, "main")
         self.assertNotIn("workspace/rename/demo-a/20261230-1", at.selectbox(key="t_branch").options)
+
+
+class TestListBranchesPages(unittest.TestCase):
+    """GitHub returns branches in pages: request branches must not push the others out."""
+
+    def page(self, names, next_url=None):
+        r = MagicMock(status_code=200)
+        r.json.return_value = [{"name": n} for n in names]
+        r.links = {"next": {"url": next_url}} if next_url else {}
+        return r
+
+    def list_with(self, *responses):
+        with patch.object(github, "is_configured", return_value=True), \
+             patch.object(github, "_get_headers", return_value={}), \
+             patch.object(github, "DEFAULT_BRANCH", "main"), \
+             patch.object(github.requests, "get", side_effect=list(responses)) as get:
+            return github.list_branches(), get
+
+    def test_the_next_link_is_followed(self):
+        branches, get = self.list_with(self.page(["access/1", "workspace/create/demo-a/1"], "https://api.github.com/p2"),
+                                       self.page(["demo-a/x", "main"]))
+        self.assertEqual(branches, ["main", "access/1", "workspace/create/demo-a/1", "demo-a/x"])
+        self.assertEqual(get.call_args_list[0].kwargs["params"], {"per_page": 100})
+        self.assertEqual(get.call_args_list[1].args[0], "https://api.github.com/p2")
+
+    def test_the_number_of_pages_is_capped(self):
+        endless = [self.page(["b"], "https://api.github.com/next")] * (github.MAX_BRANCH_PAGES + 1)
+        _, get = self.list_with(*endless)
+        self.assertEqual(get.call_count, github.MAX_BRANCH_PAGES)
 
 
 if __name__ == "__main__":

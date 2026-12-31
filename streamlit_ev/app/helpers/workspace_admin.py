@@ -341,7 +341,9 @@ def _github_create(ws_id: str, name: str, copy_default: bool) -> Dict[str, Any]:
         prefix = f"{base}/" if base else ""
         for path, entry in snap["files"].items():
             rest = path[len(prefix):] if path.startswith(prefix) else None
-            if not rest or "/" in rest or not rest.endswith(".json") or path == gh.WORKSPACES_FILE:
+            # The app's own files are matched by full path: they are in the repo root only.
+            if not rest or "/" in rest or not rest.endswith(".json") or \
+                    path in (gh.WORKSPACES_FILE, access_store.ACCESS_FILE):
                 continue
             # The copy reuses the existing blob (no download), repo.json included.
             changes.append({"path": f"{folder}/{rest}", "mode": "100644", "type": "blob", "sha": entry["sha"]})

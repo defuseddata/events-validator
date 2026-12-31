@@ -155,7 +155,7 @@ class ContextBarTests(unittest.TestCase):
         self.assertEqual(self._current(at), "demo-b")
         self.assertEqual(self._param(at), ["demo-b"])
         self.assertEqual(at.selectbox(key="context_ws").value, "demo-b")
-        self.assertNotIn("event_name", at.session_state)
+        self.assertEqual(at.session_state["event_name"], "")
         self.assertEqual(self._labels(at), [])
 
     def test_deep_link_switches_once(self):
@@ -163,6 +163,15 @@ class ContextBarTests(unittest.TestCase):
         self.assertEqual(self._current(at), "demo-a")
         at = self._run(at)
         self.switch.assert_called_once_with("demo-a")
+
+    def test_deep_link_then_export_renders(self):
+        # app.py seeds the Builder keys, then the bar switches mid-run and clears the draft.
+        at = AppTest.from_file(os.path.join(APP_DIR, "app.py"), default_timeout=30)
+        at.session_state["page"] = "export"
+        at.query_params["ws"] = "demo-a"
+        at = self._run(at)
+        self.assertEqual(self._current(at), "demo-a")
+        self.assertEqual([e.value for e in at.error], [])
 
     def test_deep_link_with_draft_asks_and_keep_restores_the_url(self):
         self.dirty = True

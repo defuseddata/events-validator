@@ -62,6 +62,9 @@ def get_repo_url() -> str:
     return f"https://github.com/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}"
 
 
+MAX_BRANCH_PAGES = 10  # of 100 branches each
+
+
 def list_branches() -> List[str]:
     """
     List all branches in the schema repository.
@@ -75,10 +78,19 @@ def list_branches() -> List[str]:
     url = f"{GITHUB_API_BASE}/repos/{SCHEMA_REPO_OWNER}/{SCHEMA_REPO_NAME}/branches"
 
     try:
-        response = requests.get(url, headers=_get_headers(), timeout=10)
-        response.raise_for_status()
-
-        branches = [b["name"] for b in response.json()]
+        branches = []
+        params = {"per_page": 100}
+        for _ in range(MAX_BRANCH_PAGES):
+            response = requests.get(url, headers=_get_headers(), params=params, timeout=10)
+            response.raise_for_status()
+            branches += [b["name"] for b in response.json()]
+            links = response.links
+            url = links.get("next", {}).get("url") if isinstance(links, dict) else None
+            params = None  # the next link carries its own
+            if not url:
+                break
+        else:
+            print(f"Listing branches stopped after {MAX_BRANCH_PAGES} pages")
 
         # Put default branch first
         if DEFAULT_BRANCH in branches:
@@ -190,9 +202,13 @@ def list_schemas(
         else:
             response.raise_for_status()
             files = response.json()
+            from helpers.access_store import ACCESS_FILE
+            # Full paths: these are files of the repo root only (SCHEMA_REPO_PATH="").
+            not_schemas = (ACCESS_FILE, WORKSPACES_FILE)
             schema_files = sorted(
                 f["name"] for f in files
                 if f["type"] == "file" and f["name"].endswith(".json") and f["name"] != "repo.json"
+                and _repo_path(f["name"], workspace) not in not_schemas
             )
     except requests.exceptions.RequestException as e:
         print(f"Error listing schemas: {e}")

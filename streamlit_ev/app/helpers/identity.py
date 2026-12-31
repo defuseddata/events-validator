@@ -203,9 +203,10 @@ def _remember_email(email: str) -> None:
     """Drop what the previous person loaded when the session now belongs to another one."""
     previous = st.session_state.get(_SESSION_EMAIL)
     if previous and previous != email:
-        from helpers.workspace import clear_builder_state, reset_session_caches
+        from helpers.workspace import clear_builder_state, clear_param_drafts, reset_session_caches
         reset_session_caches()
         clear_builder_state()
+        clear_param_drafts()
     st.session_state[_SESSION_EMAIL] = email
 
 

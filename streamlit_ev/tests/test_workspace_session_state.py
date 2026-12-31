@@ -54,8 +54,8 @@ class BuilderStateOnSwitchTests(unittest.TestCase):
         state = self._state()
         with patch.object(st, "session_state", state):
             workspace.set_current_workspace("demo-b")
-        for key in ("event_name", "loaded_schema_name", "schema", "schema_version",
-                    "event_name_conflict", "adv_expanded_f1", "array_expanded_f2",
+        self.assertEqual((state["event_name"], state["schema"], state["schema_version"]), ("", {}, 0))
+        for key in ("loaded_schema_name", "event_name_conflict", "adv_expanded_f1", "array_expanded_f2",
                     "arr_nested_reset_epoch_f3_n1"):
             self.assertNotIn(key, state, key)
 
@@ -295,6 +295,28 @@ class SessionCacheHelperTests(unittest.TestCase):
         with patch.object(st, "session_state", state):
             workspace.set_current_workspace("demo-b")
         self.assertEqual(state["explorer_cache"]["workspace"], "demo-b")
+
+
+class ClearedDraftDefaultsTests(unittest.TestCase):
+    def test_another_person_in_the_session_leaves_the_defaults_and_no_drafts(self):
+        from helpers import identity
+        state = AttrDict(_identity_email="a@example.com", schema={"x": 1}, event_name="purchase",
+                         schema_version=3, bulk_params={0: {"name": "p"}})
+        with patch.object(st, "session_state", state):
+            identity._remember_email("b@example.com")
+        self.assertEqual((state["event_name"], state["schema"], state["schema_version"]), ("", {}, 0))
+        self.assertNotIn("bulk_params", state)
+
+
+class ParamDraftsOnSwitchTests(unittest.TestCase):
+    def test_unsaved_parameters_do_not_follow_into_another_workspace(self):
+        keys = ("bulk_params", "new_nested", "show_new_param_builder", "edit_nested_items")
+        state = AttrDict(workspace="default", repo_search="q", **{key: {0: {}} for key in keys})
+        with patch.object(st, "session_state", state):
+            workspace.set_current_workspace("demo-b")
+        for key in keys:
+            self.assertNotIn(key, state, key)
+        self.assertEqual(state["repo_search"], "q")
 
 
 if __name__ == "__main__":

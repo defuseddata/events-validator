@@ -154,5 +154,41 @@ class TestBuilderRefusesBadNames(unittest.TestCase):
         self.assertTrue(self.puts.call_args[0][0].endswith("/contents/schemas/purchase.json"))
 
 
+class TestAppFilesAreNotSchemas(unittest.TestCase):
+    """With SCHEMA_REPO_PATH="" access.json and workspaces.json sit among default's schemas."""
+
+    def test_the_names_are_reserved_only_where_they_are_the_app_files(self):
+        from helpers import storage, workspace
+        cases = (  # github mode, SCHEMA_REPO_PATH, workspace -> reserved?
+            (True, "", "default", True),
+            (True, "schemas", "default", False),
+            (True, "", "demo-a", False),
+            (False, "", "default", False))  # GCS: the access list lives under _access/
+        for github_mode, path, ws, reserved in cases:
+            with patch.object(storage, "is_github_mode", return_value=github_mode), \
+                 patch.object(github, "SCHEMA_REPO_PATH", path), \
+                 patch.object(workspace, "get_current_workspace", return_value=ws):
+                for name in ["access", "workspaces"]:
+                    got = (event_name_problem(name) is not None, unwritable_schema_file(name + ".json") is not None)
+                    self.assertEqual(got, (reserved, reserved), (github_mode, path, ws, name))
+
+    def test_the_default_listing_of_a_root_layout_leaves_them_out(self):
+        names = ["access.json", "purchase.json", "repo.json", "workspaces.json"]
+        response = MagicMock(status_code=200)
+        response.json.return_value = [{"name": n, "type": "file"} for n in names]
+        with patch.object(github, "is_configured", return_value=True), \
+             patch.object(github, "_get_headers", return_value={}), \
+             patch.object(github.requests, "get", return_value=response):
+            for path, workspace, expected in (
+                    ("", "default", ["purchase.json"]),
+                    # Elsewhere a file of that name is an old schema: it stays visible.
+                    ("schemas", "default", ["access.json", "purchase.json", "workspaces.json"]),
+                    ("", "demo-a", ["access.json", "purchase.json", "workspaces.json"])):
+                github.invalidate_schema_list_cache()
+                with patch.object(github, "SCHEMA_REPO_PATH", path):
+                    self.assertEqual(github.list_schemas("main", workspace=workspace), expected, (path, workspace))
+        github.invalidate_schema_list_cache()
+
+
 if __name__ == "__main__":
     unittest.main()

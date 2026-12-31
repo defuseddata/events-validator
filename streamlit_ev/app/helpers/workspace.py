@@ -91,6 +91,11 @@ def builder_widget_key(name: str) -> str:
     return f"{name}_{epoch}" if epoch else name
 
 
+def builder_defaults() -> dict:
+    """The keys the pages read without a fallback, with the values of an empty draft."""
+    return {"event_name": "", "schema": {}, "schema_version": 0}
+
+
 def clear_builder_state() -> None:
     """Forget the schema being edited in the Builder (the draft is discarded)."""
     for key in list(st.session_state.keys()):
@@ -100,6 +105,18 @@ def clear_builder_state() -> None:
         if key in st.session_state:
             st.session_state[key] = None
     st.session_state[_BUILDER_WIDGET_EPOCH] = st.session_state.get(_BUILDER_WIDGET_EPOCH, 0) + 1
+    # Seeded again here: this can run mid-run (deep link, gate), after app.py's defaults.
+    for key, value in builder_defaults().items():
+        st.session_state[key] = value
+
+
+def clear_param_drafts() -> None:
+    """Forget the Params Repo's unsaved parameters: saving them would write them into the
+    parameter repository of whichever workspace is open by then."""
+    for key in list(st.session_state.keys()):
+        if key in ("bulk_params", "new_nested", "show_new_param_builder") or \
+                str(key).startswith("edit_nested_"):
+            del st.session_state[key]
 
 
 def set_current_workspace(workspace: str) -> None:
@@ -116,6 +133,7 @@ def set_current_workspace(workspace: str) -> None:
     st.session_state.pop("pending_confirmation", None)
     reset_session_caches()
     clear_builder_state()
+    clear_param_drafts()
 
 
 def folder(workspace: Optional[str] = None) -> str:

@@ -10,6 +10,7 @@ from validation_report import render_validation_report
 from admin import render_admin
 from helpers.context_bar import render_context_bar
 from helpers import authz, gate
+from helpers.workspace import builder_defaults
 import time
 from dotenv import load_dotenv
 load_dotenv()
@@ -20,9 +21,8 @@ st.set_page_config(page_title="Home", layout="wide")
 st.session_state.setdefault("page", "home")
 st.session_state.setdefault("upload_status", None)
 
-st.session_state.setdefault("event_name", "")
-st.session_state.setdefault("schema", {})
-st.session_state.setdefault("schema_version", int(0))
+for key, value in builder_defaults().items():
+    st.session_state.setdefault(key, value)
 
 # Menu label -> page key. "Workspaces" keeps the key "admin": session state, notices and tests use it.
 PAGE_KEYS = {"Home": "home", "Explorer": "explorer", "Builder": "builder", "Params Repo": "params repo",

@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 import requests
 
 from helpers import storage
+from helpers.access_store import ACCESS_FILE
 from helpers.workspace import DEFAULT_WORKSPACE, WORKSPACE_PATTERN, folder
 
 UNKNOWN = "unknown"
@@ -79,7 +80,8 @@ def _github_last_change(ws: str) -> Any:
         return _day(commits[0]["commit"]["committer"]["date"]) if commits else None
     # `schemas/` also holds the other workspaces' folders, and the API cannot exclude them.
     for commit in commits:
-        if any(os.path.dirname(name) == base and name != gh.WORKSPACES_FILE for name in _files_of(commit["sha"])):
+        if any(os.path.dirname(name) == base and name not in (gh.WORKSPACES_FILE, ACCESS_FILE)
+               for name in _files_of(commit["sha"])):
             return _day(commit["commit"]["committer"]["date"])
     return UNKNOWN if commits else None
 

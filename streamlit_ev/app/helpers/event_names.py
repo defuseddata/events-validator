@@ -14,6 +14,9 @@ import os
 import re
 from typing import Optional
 
+from helpers.access_store import ACCESS_FILE
+from helpers.github import WORKSPACES_FILE
+
 MAX_EVENT_NAME_LENGTH = 200
 # Invisible characters with codes 0-31 (tab, line breaks, NUL, ...), typically pasted along with
 # a name from a spreadsheet or a document.
@@ -30,6 +33,18 @@ def reserved_event_names() -> set:
     reserves it too); in GCS mode the registry can be renamed with REPO_JSON_FILE, so that name
     is reserved as well (same fallback as helpers/gcp.py: unset or empty means repo.json)."""
     return {"repo", _stem(os.getenv("REPO_JSON_FILE") or "repo.json")}
+
+
+def _is_app_file(name: str) -> bool:
+    """True when `<name>.json` of the current workspace is one of the app's own settings files.
+    That happens only in GitHub mode with SCHEMA_REPO_PATH="" and the `default` workspace, where
+    access.json and workspaces.json sit among the schemas. Anywhere else these are ordinary event
+    names (the validator accepts them), so they are not reserved."""
+    from helpers import storage
+    if not storage.is_github_mode():
+        return False
+    from helpers.github import _repo_path
+    return _repo_path(f"{name}.json") in (ACCESS_FILE, WORKSPACES_FILE)
 
 
 def event_name_problem(name) -> Optional[str]:
@@ -49,6 +64,8 @@ def event_name_problem(name) -> Optional[str]:
         return "The event name cannot start with '.'."
     if name in reserved_event_names():
         return f"'{name}' is reserved: its file is the parameter registry, not a schema."
+    if _is_app_file(name):
+        return f"'{name}' is reserved here: its file holds settings of this app, not a schema."
     return None
 
 
@@ -66,4 +83,6 @@ def unwritable_schema_file(schema_name) -> Optional[str]:
         return f"Refused to save '{schema_name}': a schema name cannot contain `/` or `\\`."
     if name in reserved_event_names():
         return f"Refused to save '{schema_name}': that file is the parameter registry, not a schema."
+    if _is_app_file(name):
+        return f"Refused to save '{schema_name}': that file holds settings of this app, not a schema."
     return None
