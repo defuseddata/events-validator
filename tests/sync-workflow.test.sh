@@ -232,6 +232,73 @@ check "duplicate reported" 'echo "$OUT" | grep -q "entry 4: workspace id a is li
 check "non-object reported" 'echo "$OUT" | grep -q "entry 5 is not an object"'
 check "empty name reported" 'echo "$OUT" | grep -q "entry 6: the name must be non-empty text"'
 
+echo "workspaces.json on main (push, manual run): problems are warnings, the sync is not held up"
+for ev in push workflow_dispatch; do
+  EVENT_NAME=$ev run_ws '{"workspaces": ['
+  check "$ev: broken JSON is a warning" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "::warning file=workspaces.json::not valid JSON" && ! echo "$OUT" | grep -q "::error"'
+  EVENT_NAME=$ev run_ws '[]'
+  check "$ev: wrong shape is a warning" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "::warning file=workspaces.json::expected"'
+  EVENT_NAME=$ev run_ws '{"workspaces": [{"id": "default"}]}'
+  check "$ev: a bad entry is a warning" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "::warning file=workspaces.json::entry 1" && ! echo "$OUT" | grep -q "::error"'
+done
+EVENT_NAME=pull_request run_ws '{"workspaces": [{"id": "default"}]}'
+check "pull request: still fails" '[ $RC -ne 0 ] && echo "$OUT" | grep -q "::error"'
+
+# --- "Check workspace folder names" (validate job) ----------------------------------------------
+ruby -ryaml -e '
+  wf = YAML.load_file(ARGV[0])
+  print wf["jobs"]["validate"]["steps"].find { |s| s["name"] == "Check workspace folder names" }["run"]
+' "$TEMPLATE" | sed -e 's/\${{ env\.SCHEMA_PATH }}/schemas/g' > "$T/folders.sh"
+# run_folders <event> <folder...>
+run_folders() {
+  local dir ev="$1" f; shift
+  dir="$(mktemp -d "$T/folders.XXXXXX")"
+  for f in "$@"; do mkdir -p "$dir/schemas/$f"; echo '{}' > "$dir/schemas/$f/x.json"; done
+  OUT="$(cd "$dir" && EVENT_NAME="$ev" bash -eo pipefail "$T/folders.sh" 2>&1)"; RC=$?
+}
+
+echo "workspace folder names: strict on pull requests, warnings on main"
+run_folders pull_request "Bad Name" default demo-a
+check "pull request fails" '[ $RC -ne 0 ] && [ "$(echo "$OUT" | grep -c "^::error::")" -eq 2 ]'
+for ev in push workflow_dispatch; do
+  run_folders $ev "Bad Name" default demo-a
+  check "$ev: two warnings, exit 0" '[ $RC -eq 0 ] && [ "$(echo "$OUT" | grep -c "^::warning::")" -eq 2 ] && ! echo "$OUT" | grep -q "::error"'
+done
+check "both checks get the event name" "ruby -ryaml -e 'wf = YAML.load_file(ARGV[0]); exit([\"Check workspace folder names\", \"Check workspaces.json\"].all? { |n| wf[\"jobs\"][\"validate\"][\"steps\"].find { |x| x[\"name\"] == n }.dig(\"env\", \"EVENT_NAME\") == \"\${{ github.event_name }}\" })' \"$TEMPLATE\""
+
+echo "JSON syntax: a broken file in a folder that is not a workspace does not stop the sync"
+ruby -ryaml -e '
+  wf = YAML.load_file(ARGV[0])
+  step = wf["jobs"]["validate"]["steps"].find { |s| s["name"] == "Validate JSON syntax" }
+  abort "step not found" unless step
+  print step["run"]
+' "$TEMPLATE" | sed -e 's/\${{ env\.SCHEMA_PATH }}/schemas/g' > "$T/syntax.sh"
+dir="$(mktemp -d "$T/syntax.XXXXXX")"; mkdir -p "$dir/schemas/Old" "$dir/schemas/demo-a"
+echo '{"broken":' > "$dir/schemas/Old/x.json"; echo '{}' > "$dir/schemas/demo-a/y.json"; echo '{}' > "$dir/schemas/z.json"
+OUT="$(cd "$dir" && bash -eo pipefail "$T/syntax.sh" 2>&1)"; RC=$?
+check "a broken file outside the workspaces is skipped" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "schemas/Old/x.json"'
+echo '{"broken":' > "$dir/schemas/demo-a/y.json"
+OUT="$(cd "$dir" && bash -eo pipefail "$T/syntax.sh" 2>&1)"; RC=$?
+check "a broken file in a workspace still fails" '[ $RC -ne 0 ]'
+
+echo "files in a badly named folder are not uploaded; the rest of the push is"
+fresh; put schemas/_access/access.json; put schemas/default/a.json; put "schemas/Bad Name/b.json"; put schemas/demo-a/c.json
+run false "schemas/_access/access.json
+schemas/default/a.json
+schemas/Bad Name/b.json
+schemas/demo-a/c.json"
+check "exit 0, the good file arrives" '[ $RC -eq 0 ] && has demo-a/c.json'
+check "the others do not" '! has _access/access.json && ! has default/a.json && ! has "Bad Name/b.json"'
+check "each is named" '[ "$(echo "$OUT" | grep -c "::warning::Not syncing")" -eq 3 ]'
+
+echo "a file removed from a badly named folder does not delete the bucket object (the live access list)"
+fresh; obj _access/access.json; obj "Bad Name/b.json"; obj demo-a/gone.json
+run false "schemas/_access/access.json
+schemas/Bad Name/b.json
+schemas/demo-a/gone.json"
+check "the access list and the other object stay" 'has _access/access.json && has "Bad Name/b.json"'
+check "a real workspace file is still deleted" '[ $RC -eq 0 ] && ! has demo-a/gone.json'
+
 # --- "Check access.json" (check-access job) --------------------------------------------------------
 # The full rule set is compared with the UI's parser in streamlit_ev/tests/test_ci_access_parity.py.
 ruby -ryaml -e '

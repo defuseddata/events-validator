@@ -52,7 +52,13 @@ jobs:
         run: npm install -g ajv-cli ajv-formats
 
       - name: Check workspace folder names
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          # Strict on pull requests only. On main the folder is already there, and failing would hold up
+          # every later schema sync: warn, and the sync step leaves such a folder out.
+          LEVEL=error
+          [ "${EVENT_NAME:-pull_request}" = "pull_request" ] || LEVEL=warning
           # schemas/*.json is the default workspace; schemas/<name>/*.json is the workspace <name>.
           # The validator only accepts these names, so a different folder would sync but never be read.
           export LC_ALL=C   # [a-z] must not match uppercase letters in other locales
@@ -61,37 +67,43 @@ jobs:
             ls "$dir"*.json >/dev/null 2>&1 || continue
             name=$(basename "$dir")
             if [ "$name" = "default" ]; then
-              echo "::error::$dir: the default workspace lives directly in ${{ env.SCHEMA_PATH }}/, not in a 'default' folder"
+              echo "::$LEVEL::$dir: the default workspace lives directly in ${{ env.SCHEMA_PATH }}/, not in a 'default' folder"
               status=1
             elif ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; then
-              echo "::error::$dir: workspace folder names use lowercase letters, digits, '-' and '_' (max 63 characters)"
+              echo "::$LEVEL::$dir: workspace folder names use lowercase letters, digits, '-' and '_' (max 63 characters)"
               status=1
             fi
           done
-          exit $status
+          if [ "$LEVEL" = "error" ]; then exit $status; fi
 
       - name: Check workspaces.json
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           # The UI's list of workspaces, at the repository root (never synced). A broken file hides every
           # workspace from the UI, so a change that breaks it fails here, for example a merge conflict
           # fixed by hand. The rules match the UI and the validator: lowercase letters, digits, '-' and
           # '_', at most 63 characters, no "default" (it always exists), each id once.
+          # On main (push or manual run) the problems are warnings: the schema sync must go on.
           [ -f workspaces.json ] || { echo "No workspaces.json: only the default workspace."; exit 0; }
           python3 - <<'PY'
-          import json, re, sys
+          import json, os, re, sys
+          STRICT = os.environ.get("EVENT_NAME", "pull_request") == "pull_request"
           ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
           def fail(msg):
-              print(f"::error file=workspaces.json::{msg}")
+              print(f"::{'error' if STRICT else 'warning'} file=workspaces.json::{msg}")
+          def stop():
+              sys.exit(1 if STRICT else 0)
           try:
               with open("workspaces.json", encoding="utf-8") as f:
                   data = json.load(f)
           except Exception as e:  # bad JSON, bad UTF-8
               fail(f"not valid JSON ({type(e).__name__}: {str(e)[:120]})")
-              sys.exit(1)
+              stop()
           entries = data.get("workspaces") if isinstance(data, dict) else None
           if not isinstance(entries, list):
               fail('expected {"workspaces": [{"id": ..., "name": ...}]}')
-              sys.exit(1)
+              stop()
           errors, seen = [], set()
           for n, entry in enumerate(entries, 1):
               if not isinstance(entry, dict):
@@ -110,7 +122,8 @@ jobs:
           for msg in errors:
               fail(msg)
           print(f"workspaces.json: {len(seen)} workspace(s), {len(errors)} problem(s)")
-          sys.exit(1 if errors else 0)
+          if errors:
+              stop()
           PY
 
       - name: Flag files in nested folders
@@ -132,6 +145,15 @@ jobs:
           shopt -s nullglob
           for file in ${{ env.SCHEMA_PATH }}/*.json ${{ env.SCHEMA_PATH }}/*/*.json; do
             if [ -f "$file" ]; then
+              # Folders that are not workspaces are never synced (the folder check names them), so
+              # a broken file there must not stop the sync of every valid workspace.
+              ws_dir="${file#${{ env.SCHEMA_PATH }}/}"
+              if [[ "$ws_dir" == */* ]]; then
+                ws_dir="${ws_dir%%/*}"
+                if [ "$ws_dir" = "default" ] || ! [[ "$ws_dir" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; then
+                  continue
+                fi
+              fi
               echo "Checking: $file"
               python3 -c "import json; json.load(open('$file'))" || exit 1
             fi
@@ -446,6 +468,16 @@ jobs:
             OBJECT="${file#${{ env.SCHEMA_PATH }}/}"
             FILENAME=$(basename "$file")
             DEST="$BUCKET_URL/${OBJECT}"
+            # The validator never reads badly named folders, and schemas/_access/ maps onto the
+            # reserved prefix of the bucket (the live access list): neither uploads nor deletes go
+            # there. The folder name check only warns on main, so this guard is what protects them.
+            if [[ "$OBJECT" == */* ]]; then
+              ws_dir="${OBJECT%%/*}"
+              if [ "$ws_dir" = "default" ] || ! [[ "$ws_dir" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; then
+                echo "::warning::Not syncing $file: '$ws_dir' is not an allowed workspace folder name"
+                continue
+              fi
+            fi
             if [ -f "$file" ]; then
               echo "Uploading $file -> $DEST"
               gsutil cp "$file" "$DEST"
