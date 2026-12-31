@@ -278,9 +278,9 @@ To achieve a "Zero-Touch" experience, Terraform manages most configuration files
 
 | File | Component | Owned By | Description |
 | :--- | :--- | :--- | :--- |
-| `terraform_backend/credentials.json` | Backend | **User** | Deployer Service Account key (Manual). |
+| `terraform_backend/credentials.json` | Backend | **User** | Optional deployer Service Account key, used only when `credentials_file` points to it; by default Terraform uses Application Default Credentials. |
 | `terraform_backend/terraform.tfvars` | Backend | **User** | Backend project configuration (Manual). |
-| `terraform_ui/credentials.json` | UI | **User** | Deployer Service Account key (Manual). |
+| `terraform_ui/credentials.json` | UI | **User** | Optional deployer Service Account key, used only when `credentials_file` points to it; by default Terraform uses Application Default Credentials. |
 | `terraform_ui/terraform.tfvars` | UI | **User** | UI project configuration (Manual). |
 | `streamlit_ev/.env` | UI | **Terraform** | App config: Bucket, Project, etc. |
 
@@ -457,7 +457,7 @@ If you deployed using the steps above:
 
 ### Rotating the GitHub token
 1.  Create a new token (same scopes as before) at https://github.com/settings/tokens/new?scopes=repo,workflow. Choose the **Expiration** you want in the form (GitHub proposes 30 days) and put the token in `github_token` in `terraform_ui/terraform.tfvars` (and in `terraform_backend/terraform.tfvars`).
-2.  Run `terraform apply` in `terraform_ui`. Terraform adds a new secret version and rolls out a new Cloud Run revision that uses it. The UI image is not rebuilt, and the local `streamlit_ev/.env` is rewritten with the new token, so the local app picks it up too.
+2.  Run `terraform apply` in `terraform_ui`. Terraform adds a new secret version and rolls out a new Cloud Run revision that uses it. The UI image is not rebuilt, and the local `streamlit_ev/.env` is rewritten with the new token, so the local app picks it up too. In `terraform_backend` no apply is needed: no resource there stores the token, and `upgrade.sh`, `update-workflows.sh` and Terraform's GitHub provider read it from `terraform.tfvars` the next time they run.
 3.  Revoke the old token on GitHub.
 
 ### Local Start

@@ -14,7 +14,7 @@ below cover what is settled so far.
 
 It updates the backend (log table before the function, targeted resources only), opens a pull request
 with the new workflows in GitHub mode (merge it, or workspace folders are not synced), and then, if
-there is a UI, updates it as step 8. Merging does not upload the workspace folders already in the
+there is a UI, updates it last. Merging does not upload the workspace folders already in the
 repository: after it, run `gh workflow run "Sync Schemas to GCS" -R <owner>/<repository> -f force_sync=true`
 once.
 

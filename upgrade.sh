@@ -557,7 +557,7 @@ if [ "$OLD_COPIES" -gt 0 ] || [ -n "$OLD_BLOCKED" ]; then
 fi
 
 # ---------------------------------------------------------------------------------------------
-# UI (step 8 of the upgrade): settings, access.json and a full terraform_ui plan. Only reading here.
+# UI (the last step of the upgrade, section 7): settings, access.json and a full terraform_ui plan. Only reading here.
 # ---------------------------------------------------------------------------------------------
 UI_UPGRADE=0       # there is a UI and it is part of this run
 UI_CHANGES=0
