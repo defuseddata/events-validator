@@ -14,7 +14,9 @@ below cover what is settled so far.
 
 It updates the backend (log table before the function, targeted resources only), opens a pull request
 with the new workflows in GitHub mode (merge it, or workspace folders are not synced), and then, if
-there is a UI, updates it as step 8:
+there is a UI, updates it as step 8. Merging does not upload the workspace folders already in the
+repository: after it, run `gh workflow run "Sync Schemas to GCS" -R <owner>/<repository> -f force_sync=true`
+once.
 
 - **The UI image is built with Cloud Build**, tagged `ui-multi-tenant-<commit>`, and
   `streamlit_image_tag` in `terraform_ui/terraform.tfvars` is changed to that tag. It is built right

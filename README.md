@@ -264,7 +264,7 @@ This project implements a secure **GitOps** workflow using **Workload Identity F
 2.  **Workflow** (`sync-to-gcs.yml`):
     *   A push to `main` that changes `schemas/` uploads the changed JSON files to the bucket, and removes deleted ones.
     *   Authentication uses OIDC tokens (no long-lived JSON keys in secrets).
-    *   **Validate Schemas** checks JSON syntax, workspace folder names and `workspaces.json`.
+    *   **Validate Schemas** checks JSON syntax, workspace folder names and `workspaces.json`. Folder names and `workspaces.json` fail a pull request only; on `main` they are warnings, so the sync goes on (files in a badly named folder are not uploaded).
     *   **Check access lists** checks `access.json`. It fails on a pull request and only warns on `main`, so a broken list never holds up the schema sync.
     *   To bring an existing repository up to date, run `./update-workflows.sh` (`--apply` opens a pull request). It covers the workflow and the repository's `README.md`; a README whose first line is no longer the shipped title is left alone.
 
@@ -739,7 +739,7 @@ Use `./upgrade.sh`, not `install.sh`. Read [UPGRADING.md](UPGRADING.md) first.
 | `--skip-ui` | Upgrades the backend only |
 | `--enable-access-control` | Turns access control on |
 
-In GitHub mode the upgrade opens a pull request with the new workflow. Merge it, or workspace folders are not synced.
+In GitHub mode the upgrade opens a pull request with the new workflow. Merge it, or workspace folders are not synced, then run `gh workflow run "Sync Schemas to GCS" -R <owner>/<repository> -f force_sync=true` once to upload the folders already in the repository.
 
 ---
 

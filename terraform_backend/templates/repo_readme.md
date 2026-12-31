@@ -40,7 +40,7 @@ Branches starting with `workspace/` or `access/` are requests made by the app. R
 
 | Check | Fails when |
 | --- | --- |
-| **Validate Schemas** | A JSON file does not parse, a workspace folder name is not allowed, or `workspaces.json` is broken. It only warns about a missing `event_name` and about files in deeper folders. |
+| **Validate Schemas** | A JSON file does not parse, or, on a pull request, a workspace folder name is not allowed or `workspaces.json` is broken (on `main` these two are warnings). It only warns about a missing `event_name` and about files in deeper folders. |
 | **Check access lists** | `access.json` is invalid. On a direct commit to `main` it only warns, and the schema sync goes on. |
 
 The checks run when a pull request changes `schemas/`, `workspaces.json`, `access.json`, `.github/` or `README.md`.
