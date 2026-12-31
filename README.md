@@ -208,7 +208,7 @@ Configure these flags in `terraform_backend/terraform.tfvars` to balance visibil
 1.  **GCP Project**: An active Google Cloud Project with **[Billing Account linked](https://console.cloud.google.com/billing)**.
     *   *Crucial*: Many APIs (Compute, Cloud Build, API Gateway) will fail to activate or describe without an active billing account, causing the installer to hang or error.
 2.  **Tools**:
-    *   [Terraform](https://developer.hashicorp.com/terraform/downloads) (>= 1.5.0)
+    *   [Terraform](https://developer.hashicorp.com/terraform/downloads) (>= 1.7, needed for the `removed` blocks)
     *   [gcloud CLI](https://cloud.google.com/sdk/docs/install) (authenticated: `gcloud auth application-default login`)
     *   [jq](https://jqlang.github.io/jq/) (required by `install.sh`)
     *   [GitHub CLI (`gh`)](https://cli.github.com/) (authenticated: `gh auth login`), only if you enable GitOps in the wizard
